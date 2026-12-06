@@ -24,10 +24,13 @@ test("opencode-plugin defines awsom-harness and registers agent transforms, hook
           ["compaction", { id: "compaction", name: "Compaction" }],
         ]);
         fn({
+          get(id: string) {
+            return agents.get(id);
+          },
           update(id: string, cb: (a: Record<string, unknown>) => void) {
-            const target = agents.get(id);
-            if (!target) return;
+            const target = agents.get(id) ?? { id, name: id };
             cb(target);
+            agents.set(id, target);
             updatedAgents.set(id, target);
           },
         });
@@ -65,6 +68,8 @@ test("opencode-plugin defines awsom-harness and registers agent transforms, hook
 
   const cleanup = await plugin.setup(mockCtx as any);
 
+  assert.equal(updatedAgents.has("architect"), false);
+  assert.equal(updatedAgents.has("builder"), false);
   assert.equal(updatedAgents.get("plan")?.name, "Architect");
   assert.deepEqual(updatedAgents.get("plan")?.model, {
     providerID: "antigravity",

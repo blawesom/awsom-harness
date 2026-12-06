@@ -34,6 +34,13 @@ async function isBridgeHealthy(baseURL: string, timeoutMs = 1500): Promise<boole
   }
 }
 
+function resolveNodeBinary(): string {
+  if (process.env.AWSOM_NODE_BIN) return process.env.AWSOM_NODE_BIN;
+  const base = path.basename(process.execPath).toLowerCase();
+  if (base === "node" || base === "node.exe") return process.execPath;
+  return "node";
+}
+
 function resolveCliEntry(): string | null {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidate = path.resolve(here, "../../cli/dist/index.js");
@@ -52,7 +59,7 @@ async function ensureBridgeRunning(config: AwsomConfig, cwd: string): Promise<bo
 
   try {
     const child = spawn(
-      process.execPath,
+      resolveNodeBinary(),
       [
         cliEntry,
         "serve",
@@ -141,7 +148,9 @@ export default Plugin.define({
     const housekeepingModelRef = parseModelRef(config.workers.housekeepingModel);
 
     const agentReg = await ctx.agent.transform((editor) => {
-      for (const id of ["plan", "architect"]) {
+      const architectIds = editor.get("architect") ? ["architect"] : ["plan"];
+      for (const id of architectIds) {
+        if (!editor.get(id)) continue;
         editor.update(id, (agent) => {
           agent.name = Agent.Name.make("Architect");
           agent.description =
@@ -151,7 +160,9 @@ export default Plugin.define({
       }
 
       if (builderModelRef) {
-        for (const id of ["build", "builder"]) {
+        const builderIds = editor.get("builder") ? ["builder"] : ["build"];
+        for (const id of builderIds) {
+          if (!editor.get(id)) continue;
           editor.update(id, (agent) => {
             agent.name = Agent.Name.make("Builder");
             agent.description =
@@ -161,7 +172,7 @@ export default Plugin.define({
         }
       }
 
-      if (exploreModelRef) {
+      if (exploreModelRef && editor.get("explore")) {
         editor.update("explore", (agent) => {
           agent.model = exploreModelRef;
         });
@@ -169,6 +180,7 @@ export default Plugin.define({
 
       if (housekeepingModelRef) {
         for (const id of ["title", "summary", "compaction"]) {
+          if (!editor.get(id)) continue;
           editor.update(id, (agent) => {
             agent.model = housekeepingModelRef;
           });
