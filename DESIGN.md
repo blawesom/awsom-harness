@@ -1,0 +1,251 @@
+# awsom-harness — Architecture & Implementation Plan
+
+## 1. Goal & Design Philosophy
+
+**`awsom-harness`** combines the strengths of **OpenCode v2** (TUI/UX, sessions, diffs, permissions, LSP, multi-provider routing) and **Google Antigravity (`agy`)** (Gemini 4 Neon harness, reasoning effort controls, quota, persistent sessions) with a **self-hosted Qwen deployment** for fast, cheap, autonomous coding execution.
+
+| Role | Runtime / Model | Responsibilities |
+|---|---|---|
+| **Strategist (`Architect`)** | Gemini 4 Neon via `agy` (`gemini-4-neon-high` default) | Requirements, architecture, task decomposition, diff review, root-cause unblocking |
+| **Executor (`Builder` & Workers)** | Self-hosted Qwen via OpenCode (`litellm/qwen` default) | Codebase exploration, file editing, implementation, test/lint/build iteration loops |
+
+### Core Principles
+1. **Keep OpenCode's UX:** Live natively inside OpenCode v2's TUI (`Tab` between `Architect` and `Builder`) rather than building a competing UI.
+2. **Preserve Antigravity's Gemini Harness:** Drive Gemini Neon through `agy`'s documented multi-turn `stream-json` interface so Antigravity keeps full control over Gemini prompting, thinking, effort levels, and conversation state.
+3. **Coarse-Grained Delegation Over Micro-Tool Routing:** Neon never burns turns on raw `grep`/`edit` loops; it delegates self-contained explore/code/verify work packets to Qwen and reviews atomic ground-truth diffs.
+4. **Isolated & Fast Execution:** Every `qwen_implement` task runs **auto-approved** inside a dedicated **git worktree**, preventing file collisions, enabling parallel tasks, and protecting the main working tree until verified and applied.
+5. **Zero Quota Waste on Housekeeping:** OpenCode's auxiliary agents (`title`, `summary`, `compaction`) stay pinned to local Qwen.
+
+---
+
+## 2. System Architecture
+
+```text
+                      ┌─────────────────────────────────────────┐
+                      │         OpenCode v2 TUI (Your UI)       │
+                      │   [Tab] Architect  ◄──►  [Tab] Builder  │
+                      └──────────┬───────────────────┬──────────┘
+                                 │                   │
+                 OpenAI SSE      │                   │ Native OpenCode tools
+              (antigravity/*)    │                   │ (litellm/qwen + LSP/bash)
+                                 ▼                   ▼
+              ┌────────────────────────────┐   ┌────────────────────────────┐
+              │   awsom-agy-bridge (TS)    │   │   Qwen Subagents / Builder │
+              │  • Local OpenAI SSE shim   │   │  • qwen-explore (read-only)│
+              │  • Warm `agy` process pool │   │  • qwen-coder  (worktree)  │
+              │  • Session map:            │   │  • qwen-verify (build/test)│
+              │    oc_session ⇄ agy_conv   │   │  • architect_consult/review│
+              │  • Sync-Delta injector     │   └─────────────▲──────────────┘
+              └─────────────┬──────────────┘                 │
+                            │                                │
+         agy --input-format stream-json                      │ opencode run --auto
+             --output-format stream-json                     │ (or direct OpenAI API)
+             --settings <session-mcp+perms>                  │ inside git worktree
+                            ▼                                │
+              ┌──────────────────────────────────────────────┴──────────────┐
+              │          Antigravity CLI (`agy` / Gemini 4 Neon)            │
+              │  • Built-in write_file & command denied via permissions     │
+              │  • Calls `awsom-qwen-mcp` tools (auto-allowed):             │
+              │    qwen_explore | qwen_implement | qwen_iterate |           │
+              │    qwen_verify  | qwen_apply     | qwen_discard |           │
+              │    workspace_diff                                           │
+              └─────────────────────────────────────────────────────────────┘
+```
+
+### Verified Platform Seams
+- **Antigravity (`agy`):**
+  - Warm persistent multi-turn sessions via `agy --input-format stream-json --output-format stream-json`, avoiding per-turn cold starts while preserving `conversation_id` and cumulative token `usage`.
+  - Session-scoped `--settings` override enforcing Neon's read-only/architect boundary (`deny: ["write_file(*)", "command(*)"]`) while auto-allowing our MCP server (`allow: ["mcp(awsom-qwen/*)", "read_file(*)"]`).
+- **OpenCode v2 (`v2.3.2+`):**
+  - Custom OpenAI-compatible provider (`antigravity/*`) pointing at `awsom-agy-bridge` for native token-by-token streaming in OpenCode's TUI.
+  - `Plugin.define` v2 plugin registering Tab-switchable primary agents (`Architect`, `Builder`), Qwen worker profiles, escalation tools, and telemetry hooks.
+
+---
+
+## 3. Dual-Mode UX & Context Synchronization
+
+### Tab-Switchable Primary Modes
+1. **`Architect` (Primary — `antigravity/gemini-4-neon-high`):**
+   - Primary conversational strategist in OpenCode's TUI.
+   - OpenCode's built-in edit/shell tools are disabled on this agent; `agy` handles orchestration via `awsom-qwen-mcp`.
+2. **`Builder` (Primary — `litellm/qwen`):**
+   - Direct, fast coding mode with OpenCode's full native toolset (file editing, bash, LSP, diffs).
+   - Includes `architect_consult` and `architect_review` tools backed by the **exact same mapped `agy` conversation**, so you or Qwen can pull Neon in without switching modes or losing context.
+
+### Preventing Context Drift Between Modes
+- **`Architect` → `Builder`:** OpenCode's session history already contains Neon's streamed replies and plans, so `Builder` sees them immediately.
+- **`Builder` → `Architect`:** `awsom-agy-bridge` tracks the last synced OpenCode message ID and git state. When returning to `Architect`, it prepends a compact **Sync Delta** (summary of intervening `Builder` turns + `git diff --stat`) to the next prompt sent to `agy`.
+
+---
+
+## 4. Worktree Isolation & Auto-Approve Lifecycle
+
+Every `qwen_implement` call runs isolated from the main working tree to eliminate collisions, enable concurrent tasks, and make auto-approve safe:
+
+1. **Create Worktree:**
+   - Creates `.awsom-worktrees/<task-id>` rooted at `HEAD`.
+   - If the main working tree has uncommitted edits (`worktreeBase: "head-plus-dirty"`), snapshots and applies the current dirty diff into the worktree base commit so Qwen sees live local edits without mutating the main tree.
+   - Falls back cleanly to direct execution (with an explicit warning) if the workspace is not a git repository.
+2. **Execute & Verify (Auto-Approve):**
+   - Runs `qwen-coder` (`opencode run --auto` or direct OpenAI-compatible loop) inside the worktree.
+   - Safety denylist blocks out-of-repo or irreversible commands (e.g., `git push --force`, `rm -rf /`, modifying paths outside the worktree).
+   - Runs `verify_cmd` and iterates autonomously up to `maxRetries` (default `3`), halting early with `status: "needs_escalation"` if identical verification failures repeat.
+3. **Review:**
+   - Computes the atomic `git diff <base>..HEAD` inside the worktree and returns a structured `ExecutionReport` to Neon.
+4. **Land, Iterate, or Discard:**
+   - **`qwen_apply(task_id)`** — Cleanly applies the verified patch onto the main working tree (escalating on merge conflict instead of clobbering) and removes the worktree.
+   - **`qwen_iterate(task_id, feedback)`** — Reuses the *same* worktree to address review feedback without redoing work from scratch.
+   - **`qwen_discard(task_id)`** — Removes the worktree and temporary branch cleanly.
+
+---
+
+## 5. Delegation & Tool Contracts
+
+### Exposed to Neon via `awsom-qwen-mcp`
+
+#### `qwen_explore`
+- **Input:** `{ goal: string, paths?: string[], thoroughness?: "quick" | "medium" | "thorough" }`
+- **Output:** Compressed Research Brief (`summary`, `relevant_files: [{ path, lines, role }]`, `key_symbols`, `open_questions`).
+
+#### `qwen_implement`
+- **Input (`TaskPacket`):**
+  ```ts
+  interface TaskPacket {
+    title: string;
+    objective: string;
+    scope_files?: string[];
+    constraints?: string[];
+    acceptance_criteria: string[];
+    verify_cmd?: string;
+    max_retries?: number;
+  }
+  ```
+- **Output (`ExecutionReport`):**
+  ```ts
+  interface ExecutionReport {
+    task_id: string;
+    status: "ready_for_review" | "needs_escalation" | "blocked";
+    summary: string;
+    files_changed: string[];
+    diff_stat: string;
+    diff_excerpt: string;
+    verify_passed: boolean;
+    verify_output: string;
+    attempts: number;
+    failure_diagnosis?: string;
+  }
+  ```
+
+#### Additional MCP Tools
+- **`qwen_iterate(task_id, feedback, verify_cmd?)`** — Continues work in an existing task worktree.
+- **`qwen_verify(commands, task_id?)`** — Runs build/test/typecheck in either a worktree or the main tree and returns a trimmed failure digest.
+- **`qwen_apply(task_id)`** — Applies the worktree patch onto the main working tree and cleans up.
+- **`qwen_discard(task_id)`** — Discards a task worktree.
+- **`workspace_diff(task_id?, ref?)`** — Fetches full or file-filtered diffs for Neon review.
+
+### Exposed to `Builder` via OpenCode Plugin
+- **`architect_consult(question, context_files?)`** — Sends a targeted high-level question to the mapped `agy` Neon session.
+- **`architect_review(diff_ref?)`** — Sends the current working-tree diff + test status to Neon for review.
+
+---
+
+## 6. Configuration Schema
+
+Stored in `awsom-harness.json` (project root) with fallback to `~/.config/awsom-harness/config.json`:
+
+```json
+{
+  "architect": {
+    "backend": "agy",
+    "model": "gemini-4-neon-high",
+    "effort": "high",
+    "bridgeHost": "127.0.0.1",
+    "bridgePort": 47821,
+    "denyDirectEdits": true
+  },
+  "workers": {
+    "driver": "opencode",
+    "exploreModel": "litellm/qwen",
+    "coderModel": "litellm/qwen",
+    "verifyModel": "litellm/qwen",
+    "autoApprove": true,
+    "maxRetries": 3,
+    "commandDenylist": ["git push --force", "git reset --hard", "rm -rf /"]
+  },
+  "worktree": {
+    "enabled": true,
+    "dir": ".awsom-worktrees",
+    "base": "head-plus-dirty",
+    "autoApplyOnGreen": false,
+    "fallbackToDirect": true
+  },
+  "guardrails": {
+    "diffExcerptMaxLines": 250,
+    "escalateOnRepeatedFailure": true
+  }
+}
+```
+
+---
+
+## 7. Repository & Package Layout
+
+TypeScript monorepo (Node/Bun compatible):
+
+```text
+awsom-harness/
+├── DESIGN.md
+├── package.json
+├── tsconfig.json
+├── bin/
+│   └── awsom.ts                 # CLI: init, serve, status, doctor, clean-worktrees
+└── packages/
+    ├── core/                    # Config loader, Zod schemas, git worktree manager,
+    │                            # session store (oc_session <-> agy_conv), telemetry
+    ├── qwen-mcp/                # Stdio MCP server injected into `agy` via --settings;
+    │                            # drives Qwen via `opencode run --auto` (or direct API)
+    ├── agy-bridge/              # Persistent `agy` stream-json process pool, Sync-Delta
+    │                            # injector, localhost OpenAI-compatible SSE server
+    └── opencode-plugin/         # OpenCode v2 Plugin.define: Architect/Builder modes,
+                                 # Qwen worker profiles, architect_consult/review tools
+```
+
+---
+
+## 8. Staged Implementation Plan
+
+### Stage 0 — Smoke Verification (Pre-Build Check)
+- Verify `agy --input-format stream-json --output-format stream-json --settings <tmp>` with a stub MCP tool and `write_file`/`command` deny rules.
+- Verify exact installed OpenCode v2 `@opencode/plugin` / `opencode.json` schema for custom providers and primary agent overrides.
+
+### Stage 1 — `packages/core`
+- Config loader & validation (`awsom-harness.json` + global defaults).
+- Typed `TaskPacket`, `ExecutionReport`, and `ResearchBrief` schemas.
+- `WorktreeManager`: create (`head-plus-dirty`), diff, apply (conflict-safe), discard, garbage-collect stale worktrees, and non-git fallback.
+- Persistent session mapping & token/turn telemetry store (`oc_session_id -> agy_conversation_id`).
+- Unit tests for worktree lifecycle (clean tree, dirty tree, conflict detection, cleanup).
+
+### Stage 2 — `packages/qwen-mcp`
+- Stdio MCP server implementing `qwen_explore`, `qwen_implement`, `qwen_iterate`, `qwen_verify`, `qwen_apply`, `qwen_discard`, `workspace_diff`.
+- Pluggable worker driver: `OpenCodeDriver` (`opencode run --auto --model ... --format json`) as default + optional `DirectOpenAIDriver` for lightweight utility calls.
+- Retry loop with repeated-error early escalation and command denylist enforcement.
+- Integration tests with mock driver + real git worktree.
+
+### Stage 3 — `packages/agy-bridge`
+- Warm `AgyProcessPool` managing persistent `agy --input-format stream-json --output-format stream-json` processes with idle TTL and crash recovery (`--conversation <id>` resume).
+- OpenAI-compatible HTTP/SSE server (`/v1/models`, `/v1/chat/completions`) translating `agy` `step_update` deltas (text + tool activity summaries) into OpenAI streaming chunks.
+- Builder→Architect **Sync Delta** tracker and injector.
+- Integration tests verifying SSE streaming, multi-turn continuity, and Sync Delta injection.
+
+### Stage 4 — `packages/opencode-plugin` & `bin/awsom`
+- OpenCode v2 plugin registering:
+  - `Architect` (`antigravity/gemini-4-neon-high`) & `Builder` (`litellm/qwen`) primary agents,
+  - `qwen-explore`, `qwen-coder`, `qwen-verify` subagent definitions,
+  - `architect_consult` and `architect_review` tools for `Builder`,
+  - Auto-start/health check for `awsom-agy-bridge` and session telemetry hooks.
+- CLI commands:
+  - `awsom init` (writes `awsom-harness.json` and OpenCode provider/plugin wiring snippet),
+  - `awsom serve` (runs the localhost `agy` bridge daemon),
+  - `awsom doctor` (checks `agy`, `opencode`, configured Qwen endpoint, git, and bridge health),
+  - `awsom clean` (prunes orphaned `.awsom-worktrees`).
+- End-to-end verification: `Architect` plans → delegates `qwen_explore` → delegates `qwen_implement` in worktree → reviews diff → `qwen_apply` → `Tab` to `Builder` → `architect_review`.
