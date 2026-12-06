@@ -33,7 +33,7 @@ interface PendingTurn {
   reject: (err: Error) => void;
   callbacks: AgyTurnCallbacks;
   emittedAnyDelta: boolean;
-  timer: NodeJS.Timeout;
+  timer?: NodeJS.Timeout;
 }
 
 class AgyWorkerProcess {
@@ -45,7 +45,9 @@ class AgyWorkerProcess {
 
   private proc: ChildProcessWithoutNullStreams | null = null;
   private conversationId?: string;
+  private persistedConversationId?: string;
   private sentPreamble = false;
+  private readonly onConversationId?: (conversationId: string) => void;
   private lastCumulativeUsage: UsageCounters = {
     inputTokens: 0,
     outputTokens: 0,
@@ -66,6 +68,7 @@ class AgyWorkerProcess {
       model: string;
       effort: string;
       existingConversationId?: string;
+      onConversationId?: (conversationId: string) => void;
     }
   ) {
     this.key = params.key;
@@ -74,6 +77,8 @@ class AgyWorkerProcess {
     this.model = params.model;
     this.effort = params.effort;
     this.conversationId = params.existingConversationId;
+    this.persistedConversationId = params.existingConversationId;
+    this.onConversationId = params.onConversationId;
     if (params.existingConversationId) {
       this.sentPreamble = true;
     }
@@ -89,6 +94,35 @@ class AgyWorkerProcess {
 
   isRunning(): boolean {
     return this.proc !== null && this.proc.exitCode === null && !this.proc.killed;
+  }
+
+  isBusy(): boolean {
+    return this.pending !== null;
+  }
+
+  private updateConversationId(id?: string): void {
+    if (!id) return;
+    this.conversationId = id;
+    if (id !== this.persistedConversationId) {
+      this.persistedConversationId = id;
+      try {
+        this.onConversationId?.(id);
+      } catch {
+        // Never let session persistence failure break active stream handling.
+      }
+    }
+  }
+
+  private armTurnTimer(pending: PendingTurn): void {
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+    }
+    const timeoutMs = this.config.architect.turnTimeoutMs;
+    pending.timer = setTimeout(() => {
+      if (this.pending !== pending) return;
+      this.kill();
+      this.failPending(new Error(`agy turn timed out after ${timeoutMs}ms of inactivity`));
+    }, timeoutMs);
   }
 
   private ensureStarted(): ChildProcessWithoutNullStreams {
@@ -136,11 +170,13 @@ class AgyWorkerProcess {
 
     const rl = readline.createInterface({ input: child.stdout });
     rl.on("line", (line) => {
+      if (this.proc !== child) return;
       const event = parseAgyEventLine(line);
       if (event) this.handleEvent(event);
     });
 
     child.stderr.on("data", (chunk: Buffer) => {
+      if (this.proc !== child) return;
       const lines = chunk.toString("utf8").split(/\r?\n/).filter(Boolean);
       for (const l of lines) {
         this.stderrTail.push(l);
@@ -149,11 +185,14 @@ class AgyWorkerProcess {
     });
 
     child.on("error", (err) => {
-      this.failPending(new Error(`Failed to spawn agy (${this.config.architect.agyBinary}): ${err.message}`));
+      if (this.proc !== child) return;
       this.proc = null;
+      this.failPending(new Error(`Failed to spawn agy (${this.config.architect.agyBinary}): ${err.message}`));
     });
 
     child.on("close", (code, signal) => {
+      rl.close();
+      if (this.proc !== child) return;
       this.proc = null;
       if (this.pending) {
         const tail = this.stderrTail.slice(-6).join(" | ");
@@ -170,8 +209,10 @@ class AgyWorkerProcess {
 
   private handleEvent(event: AgyStreamEvent): void {
     if (event.event === "init") {
-      if (event.conversation_id) {
-        this.conversationId = event.conversation_id;
+      this.updateConversationId(event.conversation_id);
+      if (this.pending) {
+        this.lastUsedAt = Date.now();
+        this.armTurnTimer(this.pending);
       }
       return;
     }
@@ -181,9 +222,9 @@ class AgyWorkerProcess {
 
     if (event.event === "step_update") {
       const su = event.step_update;
-      if (su.conversation_id) {
-        this.conversationId = su.conversation_id;
-      }
+      this.updateConversationId(su.conversation_id);
+      this.lastUsedAt = Date.now();
+      this.armTurnTimer(pending);
       if (su.step_type === "agent_response" && typeof su.text_delta === "string" && su.text_delta.length > 0) {
         pending.emittedAnyDelta = true;
         pending.callbacks.onTextDelta?.(su.text_delta);
@@ -200,9 +241,7 @@ class AgyWorkerProcess {
 
     if (event.event === "result") {
       const res = event.result;
-      if (res.conversation_id) {
-        this.conversationId = res.conversation_id;
-      }
+      this.updateConversationId(res.conversation_id);
       const responseText = res.response ?? "";
       if (!pending.emittedAnyDelta && responseText.length > 0) {
         pending.callbacks.onTextDelta?.(responseText);
@@ -237,6 +276,9 @@ class AgyWorkerProcess {
     if (!pending) return;
     clearTimeout(pending.timer);
     this.pending = null;
+    if (!this.conversationId) {
+      this.sentPreamble = false;
+    }
     pending.reject(err);
   }
 
@@ -249,18 +291,14 @@ class AgyWorkerProcess {
       this.sentPreamble = true;
 
       return new Promise<AgyTurnResult>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          this.kill();
-          this.failPending(new Error(`agy turn timed out after ${this.config.architect.turnTimeoutMs}ms`));
-        }, this.config.architect.turnTimeoutMs);
-
-        this.pending = {
+        const pending: PendingTurn = {
           resolve,
           reject,
           callbacks,
           emittedAnyDelta: false,
-          timer,
         };
+        this.pending = pending;
+        this.armTurnTimer(pending);
 
         const payload = JSON.stringify({
           event: "user",
@@ -345,6 +383,13 @@ export class AgyProcessPool {
         model,
         effort,
         existingConversationId: existing?.agyConversationId,
+        onConversationId: (conversationId) => {
+          this.sessionStore.upsert(params.ocSessionId, {
+            cwd: params.cwd,
+            agyConversationId: conversationId,
+            architectModel: model,
+          });
+        },
       });
       this.workers.set(key, worker);
     }
@@ -376,6 +421,7 @@ export class AgyProcessPool {
     const now = Date.now();
     const ttl = this.config.architect.idleTimeoutMs;
     for (const [key, worker] of this.workers.entries()) {
+      if (worker.isBusy()) continue;
       if (now - worker.getLastUsedAt() > ttl) {
         worker.kill();
         this.workers.delete(key);

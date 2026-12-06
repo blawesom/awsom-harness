@@ -45,6 +45,7 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 }
 
 function writeSseChunk(res: ServerResponse, payload: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
   res.write(`data: ${JSON.stringify(payload)}\n\n`);
 }
 
@@ -248,6 +249,14 @@ export class AgyBridgeServer {
         choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
       });
 
+      const heartbeat = setInterval(() => {
+        if (!res.writableEnded && !res.destroyed) {
+          res.write(": keepalive\n\n");
+        }
+      }, 20_000);
+      heartbeat.unref();
+      res.once("close", () => clearInterval(heartbeat));
+
       try {
         const result = await this.pool.sendTurn({
           ocSessionId,
@@ -300,8 +309,10 @@ export class AgyBridgeServer {
             total_tokens: result.usageDelta.inputTokens + result.usageDelta.outputTokens,
           },
         });
-        res.write("data: [DONE]\n\n");
-        res.end();
+        if (!res.writableEnded && !res.destroyed) {
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         writeSseChunk(res, {
@@ -317,8 +328,12 @@ export class AgyBridgeServer {
             },
           ],
         });
-        res.write("data: [DONE]\n\n");
-        res.end();
+        if (!res.writableEnded && !res.destroyed) {
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
+      } finally {
+        clearInterval(heartbeat);
       }
       return;
     }

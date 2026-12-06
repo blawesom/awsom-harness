@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { SessionStore, getDefaultConfig } from "@awsom/core";
-import { AgyBridgeServer, buildAgySessionSettings } from "./index.js";
+import { AgyBridgeServer, AgyProcessPool, buildAgySessionSettings } from "./index.js";
 
 function createFakeAgyBinary(dir: string): string {
   const scriptPath = path.join(dir, "fake-agy.mjs");
@@ -182,6 +182,179 @@ test("AgyBridgeServer streams SSE, reuses warm agy process, injects Sync Delta, 
     assert.equal(rec.usage.thinkingTokens, 30);
   } finally {
     await server.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function createSlowAndHangingFakeAgyBinary(dir: string): string {
+  const scriptPath = path.join(dir, "fake-agy-timeout.mjs");
+  const script = `#!/usr/bin/env node
+import readline from "node:readline";
+
+const convIdx = process.argv.indexOf("--conversation");
+const resumedConvId = convIdx >= 0 ? process.argv[convIdx + 1] : undefined;
+const convId = resumedConvId || ("conv-eager-" + process.pid);
+const rl = readline.createInterface({ input: process.stdin });
+
+process.stdout.write(JSON.stringify({ event: "init", conversation_id: convId, init: { cwd: process.cwd() } }) + "\\n");
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const content = msg?.message?.content ?? "";
+  const hasPreamble = content.includes("[awsom-harness Architect Mode]");
+
+  if (content.includes("MODE:ACTIVE_STEPS")) {
+    // Emit 5 step_updates 70ms apart (~350ms total > turnTimeoutMs=180ms and idleTimeoutMs=120ms).
+    let step = 0;
+    const iv = setInterval(() => {
+      step += 1;
+      process.stdout.write(JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: convId,
+          step_index: step,
+          state: step % 2 === 1 ? "ACTIVE" : "DONE",
+          step_type: "tool",
+          tool_name: "qwen_explore",
+        }
+      }) + "\\n");
+      if (step >= 5) {
+        clearInterval(iv);
+        const reply = \`completed-active-steps conv=\${convId}\`;
+        process.stdout.write(JSON.stringify({
+          event: "result",
+          result: {
+            conversation_id: convId,
+            status: "SUCCESS",
+            response: reply,
+            num_turns: 1,
+            usage: { input_tokens: 50, output_tokens: 10, thinking_tokens: 5, cache_read_tokens: 0 }
+          }
+        }) + "\\n");
+      }
+    }, 70);
+    return;
+  }
+
+  if (content.includes("MODE:HANG")) {
+    // Emit one step_update with conversation_id, then hang forever.
+    process.stdout.write(JSON.stringify({
+      event: "step_update",
+      step_update: {
+        conversation_id: convId,
+        step_index: 1,
+        state: "ACTIVE",
+        step_type: "tool",
+        tool_name: "qwen_explore",
+      }
+    }) + "\\n");
+    return;
+  }
+
+  const reply = \`resumed=\${resumedConvId ?? "none"} conv=\${convId} preamble=\${hasPreamble}\`;
+  process.stdout.write(JSON.stringify({
+    event: "result",
+    result: {
+      conversation_id: convId,
+      status: "SUCCESS",
+      response: reply,
+      num_turns: 1,
+      usage: { input_tokens: 20, output_tokens: 5, thinking_tokens: 0, cache_read_tokens: 0 }
+    }
+  }) + "\\n");
+});
+`;
+  fs.writeFileSync(scriptPath, script, "utf8");
+  fs.chmodSync(scriptPath, 0o755);
+  return scriptPath;
+}
+
+test("AgyProcessPool refreshes timeout on step_update activity and skips busy workers during evictIdle", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "awsom-active-timeout-"));
+  const fakeAgy = createSlowAndHangingFakeAgyBinary(tmp);
+  const config = getDefaultConfig();
+  config.architect.agyBinary = fakeAgy;
+  config.architect.turnTimeoutMs = 180;
+  config.architect.idleTimeoutMs = 120;
+
+  const store = new SessionStore(path.join(tmp, "sessions.json"));
+  const pool = new AgyProcessPool(config, store);
+
+  try {
+    let toolEvents = 0;
+    const turnPromise = pool.sendTurn({
+      ocSessionId: "ses-active-1",
+      cwd: tmp,
+      prompt: "MODE:ACTIVE_STEPS",
+      callbacks: {
+        onToolActivity: () => {
+          toolEvents += 1;
+          // Trigger idle eviction mid-turn while elapsed time > idleTimeoutMs.
+          pool.evictIdle();
+        },
+      },
+    });
+
+    const result = await turnPromise;
+    assert.match(result.response, /^completed-active-steps conv=conv-eager-\d+$/);
+    assert.equal(toolEvents, 5);
+    assert.equal(pool.activeCount(), 1);
+  } finally {
+    pool.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("AgyProcessPool times out on genuine inactivity while persisting conversation_id for resume", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "awsom-inactivity-"));
+  const fakeAgy = createSlowAndHangingFakeAgyBinary(tmp);
+  const config = getDefaultConfig();
+  config.architect.agyBinary = fakeAgy;
+  config.architect.turnTimeoutMs = 180;
+
+  const store = new SessionStore(path.join(tmp, "sessions.json"));
+  const pool1 = new AgyProcessPool(config, store);
+  let pool2: AgyProcessPool | null = null;
+
+  try {
+    await assert.rejects(
+      () =>
+        pool1.sendTurn({
+          ocSessionId: "ses-hang-1",
+          cwd: tmp,
+          prompt: "MODE:HANG",
+        }),
+      /agy turn timed out after 180ms of inactivity/
+    );
+
+    // Even though Turn 1 failed (architectTurns === 0), conversation_id must already be persisted!
+    const persisted = store.get("ses-hang-1");
+    assert.ok(persisted);
+    assert.equal(persisted.architectTurns, 0);
+    assert.match(persisted.agyConversationId ?? "", /^conv-eager-\d+$/);
+    const savedConvId = persisted.agyConversationId!;
+
+    // Immediate next turn on the SAME pool must succeed (stale process close must not interfere)
+    // and pass --conversation <savedConvId>.
+    const samePoolRes = await pool1.sendTurn({
+      ocSessionId: "ses-hang-1",
+      cwd: tmp,
+      prompt: "Continue after timeout",
+    });
+    assert.equal(samePoolRes.response, `resumed=${savedConvId} conv=${savedConvId} preamble=false`);
+
+    // A brand-new pool (simulating bridge restart / eviction) must ALSO resume from SessionStore!
+    pool2 = new AgyProcessPool(config, store);
+    const freshPoolRes = await pool2.sendTurn({
+      ocSessionId: "ses-hang-1",
+      cwd: tmp,
+      prompt: "Continue after bridge restart",
+    });
+    assert.equal(freshPoolRes.response, `resumed=${savedConvId} conv=${savedConvId} preamble=false`);
+  } finally {
+    pool1.shutdown();
+    pool2?.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
