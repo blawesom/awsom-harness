@@ -1,0 +1,10 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/core" },
+    { "path": "./packages/qwen-mcp" },
+    { "path": "./packages/agy-bridge" },
+    { "path": "./packages/opencode-plugin" },
+    { "path": "./packages/cli" }
+  ]
+}
