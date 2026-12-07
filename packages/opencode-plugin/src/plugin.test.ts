@@ -2,58 +2,30 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import plugin from "./index.js";
 
-test("opencode-plugin defines awsom-harness and registers agent transforms, hooks, tools, and /awsom command", async () => {
-  assert.equal(plugin.id, "awsom-harness");
+interface MockOptions {
+  backend?: "direct" | "agy";
+}
 
-  const updatedAgents = new Map<string, Record<string, unknown>>();
-  const registeredTools: string[] = [];
-  const registeredCommands: string[] = [];
+function createMockCtx(options: MockOptions = {}) {
   const sessionHooks = new Map<string, (arg: any) => Promise<void>>();
+  const disposers: string[] = [];
+  const disallowed: string[] = [];
+  const registeredTools: string[] = [];
 
-  const mockCtx = {
+  const ctx = {
     location: { directory: process.cwd() },
     options: {
       autoStartBridge: false,
       // Isolate this fixture from the developer's real global awsom config.
       config: {
-        architect: { backend: "agy", model: "gemini-4-neon-high" },
-        workers: {
-          coderModel: "litellm/qwen",
-          exploreModel: "litellm/qwen",
-          housekeepingModel: "litellm/qwen",
-        },
+        architect: { backend: options.backend ?? "direct", model: "gemini-4-neon-high" },
       },
     },
     agent: {
-      async transform(fn: (editor: any) => void) {
-        const agents = new Map<string, Record<string, unknown>>([
-          ["plan", { id: "plan", name: "Plan" }],
-          ["build", { id: "build", name: "Build" }],
-          ["explore", { id: "explore", name: "Explore" }],
-          ["title", { id: "title", name: "Title" }],
-          ["summary", { id: "summary", name: "Summary" }],
-          ["compaction", { id: "compaction", name: "Compaction" }],
-        ]);
-        fn({
-          get(id: string) {
-            return agents.get(id);
-          },
-          update(id: string, cb: (a: Record<string, unknown>) => void) {
-            const target = agents.get(id) ?? { id, name: id };
-            cb(target);
-            agents.set(id, target);
-            updatedAgents.set(id, target);
-          },
-        });
+      async transform() {
+        disallowed.push("agent.transform");
         return { dispose() {} };
       },
-    },
-    session: {
-      async hook(name: string, fn: (arg: any) => Promise<void>) {
-        sessionHooks.set(name, fn);
-        return { dispose() {} };
-      },
-      async synthetic() {},
     },
     tool: {
       async transform(fn: (editor: any) => void) {
@@ -62,50 +34,43 @@ test("opencode-plugin defines awsom-harness and registers agent transforms, hook
             registeredTools.push(tool.name);
           },
         });
-        return { dispose() {} };
+        return { dispose() { disposers.push("tools"); } };
       },
     },
     command: {
-      async transform(fn: (editor: any) => void) {
-        fn({
-          add(cmd: { name: string }) {
-            registeredCommands.push(cmd.name);
-          },
-        });
+      async transform() {
+        disallowed.push("command.transform");
         return { dispose() {} };
       },
     },
+    session: {
+      async hook(name: string, fn: (arg: any) => Promise<void>) {
+        sessionHooks.set(name, fn);
+        return { dispose() { disposers.push(name); } };
+      },
+      async synthetic() {},
+    },
   };
 
-  const cleanup = await plugin.setup(mockCtx as any);
+  return { ctx, sessionHooks, disposers, disallowed, registeredTools };
+}
 
-  assert.equal(updatedAgents.has("architect"), false);
-  assert.equal(updatedAgents.has("builder"), false);
-  assert.equal(updatedAgents.get("plan")?.name, "Architect");
-  assert.deepEqual(updatedAgents.get("plan")?.model, {
-    providerID: "antigravity",
-    id: "gemini-4-neon-high",
-  });
-  assert.equal(updatedAgents.get("build")?.name, "Builder");
-  assert.deepEqual(updatedAgents.get("build")?.model, {
-    providerID: "litellm",
-    id: "qwen",
-  });
-  assert.deepEqual(updatedAgents.get("title")?.model, {
-    providerID: "litellm",
-    id: "qwen",
-  });
-  assert.deepEqual(updatedAgents.get("compaction")?.model, {
-    providerID: "litellm",
-    id: "qwen",
-  });
+test("awsom-harness shim only installs session hooks (agents/tools live in opencode.json)", async () => {
+  const { ctx, sessionHooks, disposers, disallowed, registeredTools } = createMockCtx();
 
-  // Verify model.request hook injects headers ONLY for antigravity provider.
+  const cleanup = await plugin.setup(ctx as any);
+
+  assert.equal(plugin.id, "awsom-harness");
+  assert.deepEqual(disallowed, []);
+  assert.deepEqual([...sessionHooks.keys()].sort(), ["context", "model.request"]);
+  assert.deepEqual(registeredTools.sort(), ["architect_consult", "architect_review"]);
+
   const modelReqHook = sessionHooks.get("model.request");
   assert.ok(modelReqHook);
+
   const agyReq = {
     sessionID: "ses_123",
-    agent: "plan",
+    agent: "architect",
     kind: "primary",
     model: { providerID: "antigravity", id: "gemini-4-neon-high" },
     headers: {} as Record<string, string>,
@@ -113,6 +78,7 @@ test("opencode-plugin defines awsom-harness and registers agent transforms, hook
   await modelReqHook(agyReq);
   assert.equal(agyReq.headers["x-opencode-session-id"], "ses_123");
   assert.equal(agyReq.headers["x-opencode-directory"], process.cwd());
+  assert.equal(agyReq.headers["x-opencode-agent"], "architect");
 
   const qwenReq = {
     sessionID: "ses_123",
@@ -124,7 +90,24 @@ test("opencode-plugin defines awsom-harness and registers agent transforms, hook
   await modelReqHook(qwenReq);
   assert.equal(qwenReq.headers["x-opencode-session-id"], undefined);
 
-  // Verify context hook strips OpenCode tools ONLY for antigravity provider.
+  // Direct backend: OpenCode tool schemas must be preserved for delegation.
+  const ctxHook = sessionHooks.get("context");
+  assert.ok(ctxHook);
+  const directCtx = {
+    model: { providerID: "antigravity", id: "gemini-4-neon-high" },
+    tools: { qwen_explore: { description: "explore", input: {} } },
+  };
+  await ctxHook(directCtx);
+  assert.deepEqual(Object.keys(directCtx.tools), ["qwen_explore"]);
+
+  if (typeof cleanup === "function") await cleanup();
+  assert.deepEqual(disposers.sort(), ["context", "model.request", "tools"]);
+});
+
+test("legacy agy backend strips OpenCode tool schemas for antigravity requests", async () => {
+  const { ctx, sessionHooks } = createMockCtx({ backend: "agy" });
+  const cleanup = await plugin.setup(ctx as any);
+
   const ctxHook = sessionHooks.get("context");
   assert.ok(ctxHook);
   const agyCtx = {
@@ -134,8 +117,13 @@ test("opencode-plugin defines awsom-harness and registers agent transforms, hook
   await ctxHook(agyCtx);
   assert.deepEqual(agyCtx.tools, {});
 
-  assert.deepEqual(registeredTools.sort(), ["architect_consult", "architect_review", "awsom_status"]);
-  assert.deepEqual(registeredCommands, ["awsom"]);
+  // Other providers are untouched even in legacy mode.
+  const qwenCtx = {
+    model: { providerID: "litellm", id: "qwen" },
+    tools: { edit: { description: "edit", input: {} } },
+  };
+  await ctxHook(qwenCtx);
+  assert.deepEqual(Object.keys(qwenCtx.tools), ["edit"]);
 
   if (typeof cleanup === "function") await cleanup();
 });

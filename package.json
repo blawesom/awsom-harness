@@ -11,13 +11,14 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "tsc -b && chmod +x packages/cli/dist/index.js packages/qwen-mcp/dist/server.js",
+    "build": "tsc -b && node packages/opencode-plugin/build.mjs && chmod +x packages/cli/dist/index.js packages/qwen-mcp/dist/server.js",
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b --noEmit",
     "test": "npm run build && node --test packages/*/dist/**/*.test.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.7.2"
   },
   "dependencies": {

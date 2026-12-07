@@ -69,7 +69,7 @@ the legacy `architect.backend: "agy"` mode.
   - Session-scoped `--settings` override enforcing Neon's read-only/architect boundary (`deny: ["write_file(*)", "command(*)"]`) while auto-allowing our MCP server (`allow: ["mcp(awsom-qwen/*)", "read_file(*)"]`).
 - **OpenCode v2 (`v2.3.2+`):**
   - Custom OpenAI-compatible provider (`antigravity/*`) pointing at `awsom-agy-bridge` for native token-by-token streaming in OpenCode's TUI; streaming responses always terminate with the OpenAI `data: [DONE]` sentinel (both backends).
-  - `Plugin.define` v2 plugin registering Tab-switchable primary agents (`Architect`, `Builder`), Qwen worker profiles, escalation tools, and telemetry hooks.
+  - `Plugin.define` v2 shim injecting per-session headers (session → Gemini conversation mapping) and auto-starting the bridge. Agent profiles and the `awsom-qwen` delegation tools are declarative `opencode.json` config written by `awsom init`.
 
 ---
 
@@ -234,8 +234,8 @@ awsom-harness/
     ├── agy-bridge/              # OpenAI-compatible SSE server + Sync-Delta injector with
     │                            # two backends: native Cloud Code client (auth, catalog,
     │                            # quota, direct pool) and legacy `agy` process pool
-    └── opencode-plugin/         # OpenCode v2 Plugin.define: Architect/Builder modes,
-                                 # Qwen worker profiles, architect_consult/review tools
+    └── opencode-plugin/         # Thin shim: session headers + bridge auto-start;
+                                 # agents/delegation tools are opencode.json config
 ```
 
 ---
@@ -267,13 +267,13 @@ awsom-harness/
 - Integration tests against local fixtures (`test-upstream.ts`), plus opt-in live smoke tests gated by `AWSOM_LIVE=1` (account discovery, catalog, quota, tiny streaming inference, bridge SSE end-to-end). Protocol reference: [docs/protocols/cloud-code-v1internal.md](./docs/protocols/cloud-code-v1internal.md).
 
 ### Stage 4 — `packages/opencode-plugin` & `bin/awsom`
-- OpenCode v2 plugin registering:
-  - `Architect` (`antigravity/gemini-4-neon-high`) & `Builder` (`litellm/qwen`) primary agents,
-  - `qwen-explore`, `qwen-coder`, `qwen-verify` subagent definitions,
-  - `architect_consult` and `architect_review` tools for `Builder`,
-  - Auto-start/health check for `awsom-agy-bridge` and session telemetry hooks.
+- Thin OpenCode v2 plugin: per-session `x-opencode-*` header injection (keeps Gemini conversations separate per session), bridge health/auto-start from any repository, and `architect_consult`/`architect_review` Builder→Architect escalation tools (Neon plans/reviews, Qwen executes). Config load is fail-soft (defaults + warning).
+- Declarative OpenCode wiring (written by `awsom init`):
+  - `mcp.servers["awsom-qwen"]` so Gemini's `qwen_*` function calls execute as OpenCode tools in direct mode,
+  - `architect` (`antigravity/*`, read-only, delegation system prompt) and `builder` (`litellm/qwen`) primary agents,
+  - housekeeping agents pinned to Qwen; recursion guards deny `awsom-qwen_*` on worker agents (`build`, `explore`).
 - CLI commands:
-  - `awsom init` (writes `awsom-harness.json` and OpenCode provider/plugin wiring snippet),
+  - `awsom init` (writes `awsom-harness.json`, OpenCode provider/plugin/MCP/agents wiring, and — legacy `agy` backend only — the agy CLI MCP settings),
   - `awsom serve` (runs the localhost Architect bridge daemon),
   - `awsom doctor` (checks node, config, git, `agy`, opencode, build artifacts, OpenCode/MCP wiring, the shared Antigravity OAuth token for the direct backend, and bridge health/backend),
   - `awsom status` (bridge health/backend, Architect auth, live quota via `GET /v1/quota`, worktrees, session telemetry),

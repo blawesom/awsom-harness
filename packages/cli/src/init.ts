@@ -10,6 +10,9 @@ import {
   saveConfig,
   type AwsomConfig,
 } from "@awsom/core";
+import { ARCHITECT_PREAMBLE } from "@awsom/agy-bridge";
+
+export const AWSOM_QWEN_MCP_NAME = "awsom-qwen";
 
 export function resolveHarnessPaths(): {
   repoRoot: string;
@@ -109,6 +112,85 @@ export function buildAwsomMcpEntry(mcpServerEntry: string, config: AwsomConfig):
   };
 }
 
+/**
+ * OpenCode-local `awsom-qwen` MCP server entry. In `direct` mode this is how
+ * Gemini's `qwen_*` function calls become real OpenCode tool executions.
+ */
+export function buildOpenCodeMcpServerEntry(
+  mcpServerEntry: string,
+  config: AwsomConfig
+): Record<string, unknown> {
+  return {
+    type: "local",
+    command: [process.execPath, mcpServerEntry],
+    timeout: {
+      startup: 30_000,
+      catalog: 60_000,
+      // Worker tasks (implement/verify) can run for minutes; default MCP
+      // request timeouts are far too short for them.
+      execution: config.architect.mcpTimeoutSeconds * 1000 + 60_000,
+    },
+  };
+}
+
+/**
+ * Declarative OpenCode agent wiring (replaces the old plugin agent remapping):
+ * - `architect`: primary Neon agent, read-only, delegates via awsom-qwen tools.
+ * - `builder`: primary Qwen agent with full native tools.
+ * - `build`/`explore`: deny the worker tools so Qwen worker sessions spawned
+ *   by awsom-qwen itself cannot recursively delegate.
+ * - housekeeping agents pinned to the cheap local model (no Neon quota burn).
+ */
+export function buildOpenCodeAgentEntries(config: AwsomConfig): Record<string, unknown> {
+  const denyQwen = { action: `${AWSOM_QWEN_MCP_NAME}_*`, resource: "*", effect: "deny" };
+  return {
+    architect: {
+      mode: "primary",
+      model: `antigravity/${config.architect.model}`,
+      description:
+        "Architect (Gemini Neon via awsom bridge): read-only strategist that delegates exploration and implementation to Qwen workers.",
+      system: ARCHITECT_PREAMBLE,
+      permissions: [
+        { action: `${AWSOM_QWEN_MCP_NAME}_*`, resource: "*", effect: "allow" },
+        { action: "edit", resource: "*", effect: "deny" },
+        { action: "shell", resource: "*", effect: "deny" },
+      ],
+    },
+    builder: {
+      mode: "primary",
+      model: config.workers.coderModel,
+      description: "Builder (self-hosted Qwen): fast local coding with OpenCode's full native toolset.",
+      permissions: [denyQwen],
+    },
+    build: { permissions: [denyQwen] },
+    explore: { permissions: [denyQwen] },
+    title: { model: config.workers.housekeepingModel },
+    summary: { model: config.workers.housekeepingModel },
+    compaction: { model: config.workers.housekeepingModel },
+  };
+}
+
+function isJsonObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Merge our agent entry without clobbering unrelated user customizations. */
+function mergeAgentEntry(id: string, existing: unknown, ours: Record<string, unknown>): Record<string, unknown> {
+  if (!isJsonObject(existing)) return ours;
+  const merged: Record<string, unknown> = { ...existing, ...ours };
+  // For built-in worker agents we only append our recursion guard; preserve
+  // the user's other permission rules instead of replacing them.
+  if ((id === "build" || id === "explore") && Array.isArray(existing.permissions)) {
+    const mergedPerms = [...existing.permissions] as Array<Record<string, unknown>>;
+    for (const rule of (ours.permissions ?? []) as Array<Record<string, unknown>>) {
+      const key = JSON.stringify(rule);
+      if (!mergedPerms.some((r) => JSON.stringify(r) === key)) mergedPerms.push(rule);
+    }
+    merged.permissions = mergedPerms;
+  }
+  return merged;
+}
+
 export interface InitOptions {
   cwd: string;
   scope: "global" | "project";
@@ -181,6 +263,25 @@ export function runInit(options: InitOptions): InitActionReport {
     }
     oc.plugins = existingPlugins;
 
+    // Direct (agy-free) delegation path: expose the Qwen worker tools to
+    // OpenCode itself so Gemini's function calls execute as OpenCode tools.
+    const existingMcp = isJsonObject(oc.mcp) ? oc.mcp : {};
+    const existingServers = isJsonObject(existingMcp.servers) ? existingMcp.servers : {};
+    oc.mcp = {
+      ...existingMcp,
+      servers: {
+        ...existingServers,
+        [AWSOM_QWEN_MCP_NAME]: buildOpenCodeMcpServerEntry(mcpServerEntry, config),
+      },
+    };
+
+    const existingAgents = isJsonObject(oc.agents) ? oc.agents : {};
+    const mergedAgents: Record<string, unknown> = { ...existingAgents };
+    for (const [id, entry] of Object.entries(buildOpenCodeAgentEntries(config))) {
+      mergedAgents[id] = mergeAgentEntry(id, existingAgents[id], entry as Record<string, unknown>);
+    }
+    oc.agents = mergedAgents;
+
     if (!options.dryRun) {
       opencodeBackupPath = writeJsonWithBackup(opencodeConfigPath, oc);
     }
@@ -188,7 +289,9 @@ export function runInit(options: InitOptions): InitActionReport {
 
   let mcpConfigPath: string | undefined;
   let mcpBackupPath: string | null | undefined;
-  if (!options.skipMcp) {
+  // The agy CLI's own MCP settings are only needed by the legacy `agy` backend;
+  // in the default direct mode OpenCode drives qwen_* tools itself (above).
+  if (!options.skipMcp && config.architect.backend === "agy") {
     mcpConfigPath =
       options.agyMcpConfigPath ??
       (options.scope === "project"

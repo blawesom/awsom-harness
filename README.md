@@ -14,7 +14,7 @@ See [DESIGN.md](./DESIGN.md) for the full architecture specification.
 - `packages/core` (`@awsom/core`) — Config loader (`awsom-harness.json`), Zod delegation contracts (`TaskPacket`, `ExecutionReport`, `ResearchBrief`), git worktree manager (`head-plus-dirty` snapshots, atomic diffs, conflict-safe apply, discard), safety denylist, error fingerprinting, and atomic session/telemetry store.
 - `packages/qwen-mcp` (`@awsom/qwen-mcp`) — Stdio MCP server exposed to `agy` (`qwen_explore`, `qwen_implement`, `qwen_iterate`, `qwen_verify`, `qwen_apply`, `qwen_discard`, `workspace_diff`), running auto-approved Qwen workers via `opencode run --auto` (or direct OpenAI-compatible API) inside isolated worktrees with retry & repeated-error early escalation.
 - `packages/agy-bridge` (`@awsom/agy-bridge`) — Localhost OpenAI-compatible SSE server (`antigravity/*`) with two backends: the native Cloud Code client (`CloudCodeClient`, `AntigravityAuth`, `DirectArchitectPool` — OAuth refresh, model catalog, quota, streaming translation) and the legacy warm `agy` process pool, plus the Builder→Architect Sync Delta injector.
-- `packages/opencode-plugin` (`@awsom/opencode-plugin`) — OpenCode v2 `Plugin.define` plugin mapping Tab-switchable `Architect` (`antigravity/gemini-4-neon-high`) ↔ `Builder` (`litellm/qwen`), pinning housekeeping agents (`title`, `summary`, `compaction`) to local Qwen, injecting session headers, auto-starting the bridge, and registering `architect_consult`, `architect_review`, `awsom_status`, and `/awsom`.
+- `packages/opencode-plugin` (`@awsom/opencode-plugin`) — a deliberately thin OpenCode v2 `Plugin.define` shim: injects per-session headers (so the bridge maps each OpenCode session to its own Gemini conversation), auto-starts the bridge from any repository, and registers the two Builder→Architect escalation tools (`architect_consult`, `architect_review`). Agent profiles, housekeeping model pinning, and the `awsom-qwen` MCP delegation tools are wired declaratively into `opencode.json` by `awsom init`; self-contained bundled build (inlines `@awsom/core`) so long-running OpenCode servers never load a stale core module.
 - `packages/cli` (`@awsom/cli`) — `awsom` CLI (`init`, `serve`, `doctor`, `status`, `clean`, `service`).
 
 ## Quickstart
@@ -37,6 +37,16 @@ node packages/cli/dist/index.js init
 # Verify toolchain, wiring, auth, and bridge health
 node packages/cli/dist/index.js doctor
 ```
+
+## Daily use
+
+`awsom init` writes into `opencode.json` (global by default):
+
+- `providers.antigravity` → `http://127.0.0.1:47821/v1` (the bridge),
+- `mcp.servers["awsom-qwen"]` → stdio MCP server, so in **direct** mode Gemini's `qwen_*` function calls execute as OpenCode tools (no `agy` binary involved),
+- `agents.architect` (primary, `antigravity/gemini-4-neon-high`, read-only, system prompt pushing delegation to `qwen_explore` / `qwen_implement` / `qwen_verify` / `qwen_apply`), `agents.builder` (primary, `litellm/qwen`), and housekeeping models pinned to Qwen. Recursion guards deny `awsom-qwen_*` to the `build`/`explore` agents used by the worker sessions themselves.
+
+Select **Architect** with Tab or `opencode run --agent architect`; Builder with `--agent builder`. From Builder turns, `architect_consult` (Neon planning/escalation) and `architect_review` (Neon diff review) run on the same Gemini conversation, so Neon steers while Qwen executes without switching modes.
 
 ## Day-2 Commands
 

@@ -2,24 +2,26 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig, type AwsomConfig } from "@awsom/core";
-import { Agent, Model, Plugin, Provider } from "@opencode/plugin";
+import { getDefaultConfig, loadConfig, type AwsomConfig } from "@awsom/core";
+import { Plugin } from "@opencode/plugin";
 
 const ANTIGRAVITY_PROVIDER_ID = "antigravity";
 
-interface ParsedModelRef {
-  providerID: Provider.ID;
-  id: Model.ID;
-}
-
-function parseModelRef(raw: string): ParsedModelRef | null {
-  const idx = raw.indexOf("/");
-  if (idx <= 0 || idx >= raw.length - 1) return null;
-  return {
-    providerID: Provider.ID.make(raw.slice(0, idx)),
-    id: Model.ID.make(raw.slice(idx + 1)),
-  };
-}
+/**
+ * Thin awsom-harness shim.
+ *
+ * Everything declarative lives in `opencode.json` (written by `awsom init`):
+ * the `antigravity` provider, the `awsom-qwen` MCP server (Neon -> Qwen
+ * delegation in direct mode), the architect/builder agents, and housekeeping
+ * model pinning. This plugin only keeps the behavior that cannot be expressed
+ * in config:
+ *
+ *  1. per-request session headers so the bridge maps each OpenCode session to
+ *     its own persistent Gemini conversation (contents + thoughtSignatures);
+ *  2. best-effort bridge health check / auto-start from any repository;
+ *  3. `architect_consult` / `architect_review` Builder→Architect escalation
+ *     tools (they need the live sessionID, so they cannot be config).
+ */
 
 function getBridgeBaseURL(config: AwsomConfig): string {
   return `http://${config.architect.bridgeHost}:${config.architect.bridgePort}`;
@@ -41,27 +43,69 @@ function resolveNodeBinary(): string {
   return "node";
 }
 
-function resolveCliEntry(): string | null {
+interface CliLaunch {
+  /** Executable to spawn. */
+  cmd: string;
+  /** Args before the `serve` subcommand (CLI entry file, or empty for a binary). */
+  prefix: string[];
+  label: string;
+}
+
+function findOnPath(name: string): string | null {
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, name);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // keep looking
+    }
+  }
+  return null;
+}
+
+/**
+ * Locate the awsom CLI to auto-start the bridge with:
+ *  1. `AWSOM_CLI_ENTRY` override (absolute path to the CLI entry),
+ *  2. the monorepo layout (`../../cli/dist/index.js` next to this plugin),
+ *  3. `awsom` on PATH (npm link / global install — works from any repo).
+ */
+function resolveCliLaunch(): CliLaunch | null {
+  if (process.env.AWSOM_CLI_ENTRY) {
+    const entry = path.resolve(process.env.AWSOM_CLI_ENTRY);
+    if (fs.existsSync(entry)) {
+      return { cmd: resolveNodeBinary(), prefix: [entry], label: entry };
+    }
+  }
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidate = path.resolve(here, "../../cli/dist/index.js");
-  return fs.existsSync(candidate) ? candidate : null;
+  const repoEntry = path.resolve(here, "../../cli/dist/index.js");
+  if (fs.existsSync(repoEntry)) {
+    return { cmd: resolveNodeBinary(), prefix: [repoEntry], label: repoEntry };
+  }
+  const awsomBin = findOnPath("awsom");
+  if (awsomBin) {
+    return { cmd: awsomBin, prefix: [], label: awsomBin };
+  }
+  return null;
 }
 
 async function ensureBridgeRunning(config: AwsomConfig, cwd: string): Promise<boolean> {
   const baseURL = getBridgeBaseURL(config);
   if (await isBridgeHealthy(baseURL)) return true;
 
-  const cliEntry = resolveCliEntry();
-  if (!cliEntry) {
-    console.warn("[awsom-harness] Bridge is not running and CLI entry not found for auto-start.");
+  const launch = resolveCliLaunch();
+  if (!launch) {
+    console.warn(
+      "[awsom-harness] Bridge is not running and no awsom CLI entry found for auto-start (set AWSOM_CLI_ENTRY or put `awsom` on PATH)."
+    );
     return false;
   }
 
   try {
     const child = spawn(
-      resolveNodeBinary(),
+      launch.cmd,
       [
-        cliEntry,
+        ...launch.prefix,
         "serve",
         "--host",
         config.architect.bridgeHost,
@@ -95,12 +139,12 @@ async function ensureBridgeRunning(config: AwsomConfig, cwd: string): Promise<bo
 async function callBridgeJson<T>(
   baseURL: string,
   pathname: string,
-  init?: { method?: string; body?: unknown; timeoutMs?: number }
+  init?: { body?: unknown; timeoutMs?: number }
 ): Promise<T> {
   const res = await fetch(`${baseURL}${pathname}`, {
-    method: init?.method ?? (init?.body ? "POST" : "GET"),
-    headers: init?.body ? { "content-type": "application/json" } : undefined,
-    body: init?.body ? JSON.stringify(init.body) : undefined,
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(init?.body ?? {}),
     signal: AbortSignal.timeout(init?.timeoutMs ?? 600_000),
   });
   const text = await res.text();
@@ -116,12 +160,25 @@ export default Plugin.define({
     const directory = String(ctx.location.directory);
     const pluginOpts = (ctx.options ?? {}) as Record<string, unknown>;
     const autoStartBridge = pluginOpts.autoStartBridge !== false;
-    const config = loadConfig({
-      cwd: directory,
-      overrides: typeof pluginOpts.config === "object" && pluginOpts.config !== null
-        ? (pluginOpts.config as Record<string, unknown>)
-        : undefined,
-    });
+    let config: AwsomConfig;
+    try {
+      config = loadConfig({
+        cwd: directory,
+        overrides: typeof pluginOpts.config === "object" && pluginOpts.config !== null
+          ? (pluginOpts.config as Record<string, unknown>)
+          : undefined,
+      });
+    } catch (err) {
+      // A schema/config mismatch must not take the whole plugin down (e.g. a
+      // long-running OpenCode server re-importing after a harness rebuild).
+      // Fall back to defaults and tell the user how to get the real config.
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[awsom-harness] Config validation failed (${msg}); falling back to defaults. ` +
+          "If this appeared right after a rebuild, restart the OpenCode server so it loads the new harness modules."
+      );
+      config = getDefaultConfig();
+    }
     const baseURL = getBridgeBaseURL(config);
 
     const disposers: Array<() => void | Promise<void>> = [];
@@ -134,62 +191,9 @@ export default Plugin.define({
       });
     }
 
-    // 1. Update primary and housekeeping agents:
-    //    - `plan` (and `architect` if present) -> Architect (Gemini Neon via antigravity bridge)
-    //    - `build` (and `builder` if present) -> Builder (self-hosted Qwen)
-    //    - `explore` -> Qwen explore model
-    //    - `title`, `summary`, `compaction` -> pinned to local Qwen (zero Neon quota waste)
-    const architectModelRef: ParsedModelRef = {
-      providerID: Provider.ID.make(ANTIGRAVITY_PROVIDER_ID),
-      id: Model.ID.make(config.architect.model),
-    };
-    const builderModelRef = parseModelRef(config.workers.coderModel);
-    const exploreModelRef = parseModelRef(config.workers.exploreModel);
-    const housekeepingModelRef = parseModelRef(config.workers.housekeepingModel);
-
-    const agentReg = await ctx.agent.transform((editor) => {
-      const architectIds = editor.get("architect") ? ["architect"] : ["plan"];
-      for (const id of architectIds) {
-        if (!editor.get(id)) continue;
-        editor.update(id, (agent) => {
-          agent.name = Agent.Name.make("Architect");
-          agent.description =
-            "High-level strategist (Gemini Neon via Antigravity bridge) orchestrating Qwen workers in isolated git worktrees.";
-          agent.model = architectModelRef;
-        });
-      }
-
-      if (builderModelRef) {
-        const builderIds = editor.get("builder") ? ["builder"] : ["build"];
-        for (const id of builderIds) {
-          if (!editor.get(id)) continue;
-          editor.update(id, (agent) => {
-            agent.name = Agent.Name.make("Builder");
-            agent.description =
-              "Fast local coder (self-hosted Qwen) with full OpenCode editing/LSP tools + Architect escalation tools.";
-            agent.model = builderModelRef;
-          });
-        }
-      }
-
-      if (exploreModelRef && editor.get("explore")) {
-        editor.update("explore", (agent) => {
-          agent.model = exploreModelRef;
-        });
-      }
-
-      if (housekeepingModelRef) {
-        for (const id of ["title", "summary", "compaction"]) {
-          if (!editor.get(id)) continue;
-          editor.update(id, (agent) => {
-            agent.model = housekeepingModelRef;
-          });
-        }
-      }
-    });
-    disposers.push(() => agentReg.dispose());
-
-    // 2. Inject deterministic session + workspace headers on every `antigravity` model request.
+    // 1. Inject deterministic session + workspace headers on every
+    //    `antigravity` model request. Without these the bridge collapses all
+    //    sessions of a directory into one Gemini conversation.
     const modelReqReg = await ctx.session.hook("model.request", async (req) => {
       if (String(req.model.providerID) !== ANTIGRAVITY_PROVIDER_ID) return;
       if (autoStartBridge) {
@@ -202,21 +206,23 @@ export default Plugin.define({
     });
     disposers.push(() => modelReqReg.dispose());
 
-    // The legacy agy backend orchestrates its own Gemini tool loop. In direct
-    // mode, forward OpenCode's tool schemas to Cloud Code; OpenCode executes
-    // returned function calls and the bridge replays their results.
+    // 2. Legacy `agy` backend orchestrates its own Gemini tool loop; in that
+    //    mode OpenCode's tool schemas must not be forwarded. In the default
+    //    direct mode they are passed through so OpenCode executes Gemini's
+    //    function calls (including the awsom-qwen delegation tools).
     const ctxReg = await ctx.session.hook("context", async (req) => {
       if (String(req.model.providerID) !== ANTIGRAVITY_PROVIDER_ID) return;
       if (config.architect.backend !== "direct") req.tools = {};
     });
     disposers.push(() => ctxReg.dispose());
 
-    // 4. Register Builder -> Architect escalation tools (`architect_consult`, `architect_review`, `awsom_status`).
+    // 3. Builder -> Architect escalation on the SAME Gemini conversation:
+    //    Neon plans/reviews, the Qwen Builder executes the low-level work.
     const toolReg = await ctx.tool.transform((editor) => {
       editor.add({
         name: "architect_consult",
         description:
-          "Consult the Architect (Gemini 4 Neon via Antigravity) on the shared session for high-level architecture advice, debugging root-cause analysis, or unblocking stuck loops.",
+          "Ask the Architect (Gemini Neon via the awsom bridge) for high-level architecture advice, task decomposition, or debugging root-cause analysis on this same session. Use from Builder turns when the user wants Neon involved without switching agents.",
         input: {
           type: "object",
           properties: {
@@ -254,7 +260,7 @@ export default Plugin.define({
       editor.add({
         name: "architect_review",
         description:
-          "Request a ground-truth git diff review from the Architect (Gemini 4 Neon via Antigravity) on the shared session.",
+          "Request a ground-truth git diff review from the Architect (Gemini Neon via the awsom bridge) on this same session. Use from Builder turns before landing substantial edits.",
         input: {
           type: "object",
           properties: {
@@ -264,7 +270,7 @@ export default Plugin.define({
             },
             focus: {
               type: "string",
-              description: "Optional review focus area (e.g. concurrency, security, edge cases).",
+              description: "Optional review focus area (e.g. correctness, concurrency, security, edge cases).",
             },
           },
         },
@@ -287,112 +293,11 @@ export default Plugin.define({
           return { content: data.response };
         },
       });
-
-      editor.add({
-        name: "awsom_status",
-        description: "Show awsom-harness bridge status, active worktrees, and Neon vs Qwen session telemetry.",
-        input: { type: "object", properties: {} },
-        async execute() {
-          const healthy = await isBridgeHealthy(baseURL);
-          if (!healthy) {
-            return {
-              content: `awsom-agy-bridge is not reachable at ${baseURL}. Run \`awsom serve\` or check \`awsom doctor\`.`,
-            };
-          }
-          const status = await callBridgeJson<unknown>(
-            baseURL,
-            `/awsom/status?cwd=${encodeURIComponent(directory)}`
-          );
-          return { content: JSON.stringify(status, null, 2) };
-        },
-      });
     });
     disposers.push(() => toolReg.dispose());
 
-    // 5. Register `/awsom` slash command for quick status & manual Architect review from any mode.
-    const cmdReg = await ctx.command.transform((editor) => {
-      editor.add({
-        name: "awsom",
-        description: "Inspect awsom-harness status or invoke Architect review (/awsom status | review [focus] | consult <question>)",
-        async execute({ sessionID, prompt }) {
-          const rawText = prompt.text.trim();
-          const [sub = "status", ...rest] = rawText.length > 0 ? rawText.split(/\s+/) : ["status"];
-          const arg = rest.join(" ").trim();
-
-          try {
-            if (autoStartBridge) await ensureBridgeRunning(config, directory);
-            if (sub === "review") {
-              const data = await callBridgeJson<{ response: string }>(baseURL, "/awsom/review", {
-                body: { sessionId: String(sessionID), cwd: directory, focus: arg || undefined },
-                timeoutMs: config.architect.turnTimeoutMs,
-              });
-              await ctx.session.synthetic({
-                sessionID,
-                text: `## Architect Review (Gemini Neon)\n\n${data.response}`,
-                description: "awsom architect review",
-                resume: false,
-              });
-              return;
-            }
-            if (sub === "consult" && arg) {
-              const data = await callBridgeJson<{ response: string }>(baseURL, "/awsom/consult", {
-                body: { sessionId: String(sessionID), cwd: directory, question: arg },
-                timeoutMs: config.architect.turnTimeoutMs,
-              });
-              await ctx.session.synthetic({
-                sessionID,
-                text: `## Architect Consultation (Gemini Neon)\n\n${data.response}`,
-                description: "awsom architect consultation",
-                resume: false,
-              });
-              return;
-            }
-
-            const status = await callBridgeJson<{
-              activeWorkers: number;
-              worktrees: Array<{ taskId: string; mode: string }>;
-              sessions: Array<{
-                ocSessionId: string;
-                architectTurns: number;
-                qwenTasks: number;
-                usage: { inputTokens: number; outputTokens: number; thinkingTokens: number };
-              }>;
-              config: Record<string, string>;
-            }>(baseURL, `/awsom/status?cwd=${encodeURIComponent(directory)}`);
-            const current = status.sessions.find((s) => s.ocSessionId === String(sessionID));
-            const lines = [
-              `### awsom-harness status`,
-              `- Bridge: \`${baseURL}\` (active warm \`agy\` workers: ${status.activeWorkers})`,
-              `- Architect: \`${status.config.architectModel}\` (effort: \`${status.config.effort}\`)`,
-              `- Qwen workers: explore=\`${status.config.exploreModel}\`, coder=\`${status.config.coderModel}\``,
-              `- Active worktrees in repo: ${status.worktrees.length}`,
-            ];
-            if (current) {
-              lines.push(
-                `- This session: ${current.architectTurns} Architect turn(s), ${current.qwenTasks} Qwen task(s), Neon tokens in=${current.usage.inputTokens} out=${current.usage.outputTokens} think=${current.usage.thinkingTokens}`
-              );
-            }
-            await ctx.session.synthetic({
-              sessionID,
-              text: lines.join("\n"),
-              description: "awsom status",
-              resume: false,
-            });
-          } catch (err) {
-            await ctx.session.synthetic({
-              sessionID,
-              text: `awsom-harness error: ${err instanceof Error ? err.message : String(err)}`,
-              description: "awsom error",
-              resume: false,
-            });
-          }
-        },
-      });
-    });
-    disposers.push(() => cmdReg.dispose());
-
     console.log(
-      `[awsom-harness] ready (Architect=${ANTIGRAVITY_PROVIDER_ID}/${config.architect.model}, Builder=${config.workers.coderModel}, bridge=${baseURL})`
+      `[awsom-harness] ready (architect model=${ANTIGRAVITY_PROVIDER_ID}/${config.architect.model}, bridge=${baseURL})`
     );
 
     return () => {
