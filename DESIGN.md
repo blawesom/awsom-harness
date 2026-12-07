@@ -6,12 +6,12 @@
 
 | Role | Runtime / Model | Responsibilities |
 |---|---|---|
-| **Strategist (`Architect`)** | Gemini 4 Neon via `agy` (`gemini-4-neon-high` default) | Requirements, architecture, task decomposition, diff review, root-cause unblocking |
+| **Strategist (`Architect`)** | Gemini 4 Neon via native Cloud Code `v1internal` client (default) or the `agy` CLI (`gemini-4-neon-high` default) | Requirements, architecture, task decomposition, diff review, root-cause unblocking |
 | **Executor (`Builder` & Workers)** | Self-hosted Qwen via OpenCode (`litellm/qwen` default) | Codebase exploration, file editing, implementation, test/lint/build iteration loops |
 
 ### Core Principles
 1. **Keep OpenCode's UX:** Live natively inside OpenCode v2's TUI (`Tab` between `Architect` and `Builder`) rather than building a competing UI.
-2. **Preserve Antigravity's Gemini Harness:** Drive Gemini Neon through `agy`'s documented multi-turn `stream-json` interface so Antigravity keeps full control over Gemini prompting, thinking, effort levels, and conversation state.
+2. **Preserve Antigravity's Gemini Harness:** Speak to Gemini through Cloud Code's own `v1internal` plane (the `agy` CLI's endpoints, OAuth credential, model catalog, quota, and effort-level model IDs) — first natively in-process (`architect.backend: "direct"`, no subprocess), or by driving `agy`'s documented multi-turn `stream-json` interface (`architect.backend: "agy"`). Either way Antigravity keeps control over Gemini prompting, thinking, and conversation state. Protocol reference: [docs/protocols/cloud-code-v1internal.md](./docs/protocols/cloud-code-v1internal.md).
 3. **Coarse-Grained Delegation Over Micro-Tool Routing:** Neon never burns turns on raw `grep`/`edit` loops; it delegates self-contained explore/code/verify work packets to Qwen and reviews atomic ground-truth diffs.
 4. **Isolated & Fast Execution:** Every `qwen_implement` task runs **auto-approved** inside a dedicated **git worktree**, preventing file collisions, enabling parallel tasks, and protecting the main working tree until verified and applied.
 5. **Zero Quota Waste on Housekeeping:** OpenCode's auxiliary agents (`title`, `summary`, `compaction`) stay pinned to local Qwen.
@@ -32,13 +32,13 @@
               ┌────────────────────────────┐   ┌────────────────────────────┐
               │   awsom-agy-bridge (TS)    │   │   Qwen Subagents / Builder │
               │  • Local OpenAI SSE shim   │   │  • qwen-explore (read-only)│
-              │  • Warm `agy` process pool │   │  • qwen-coder  (worktree)  │
+              │  • direct Cloud Code | agy │   │  • qwen-coder  (worktree)  │
               │  • Session map:            │   │  • qwen-verify (build/test)│
               │    oc_session ⇄ agy_conv   │   │  • architect_consult/review│
               │  • Sync-Delta injector     │   └─────────────▲──────────────┘
               └─────────────┬──────────────┘                 │
                             │                                │
-         agy --input-format stream-json                      │ opencode run --auto
+         agy --input-format stream-json (legacy)             │ opencode run --auto
              --output-format stream-json                     │ (or direct OpenAI API)
              --settings <session-mcp+perms>                  │ inside git worktree
                             ▼                                │
@@ -52,12 +52,23 @@
               └─────────────────────────────────────────────────────────────┘
 ```
 
+In the default `direct` backend the bridge short-circuits the `agy` subprocess: it calls Cloud Code
+`v1internal:*` directly over HTTPS with the shared `agy` OAuth token, forwards OpenCode's tool
+schemas to Gemini, executes returned `functionCall`s in OpenCode, and replays the results (with
+`thoughtSignature` round-trips) back to the same conversation. The `agy` subprocess path above is
+the legacy `architect.backend: "agy"` mode.
+
 ### Verified Platform Seams
-- **Antigravity (`agy`):**
+- **Cloud Code `v1internal` (native/direct backend):**
+  - Chat `streamGenerateContent?alt=sse` on the daily host with prod failover; `loadCodeAssist` on prod for project/tier discovery; `fetchAvailableModels` and `retrieveUserQuotaSummary` for catalog and quota (see [docs/protocols/cloud-code-v1internal.md](./docs/protocols/cloud-code-v1internal.md)).
+  - Shared `agy login` OAuth credential (`~/.gemini/antigravity-cli/antigravity-oauth-token`), refreshed singleflight-style with atomic compare-and-write so the `agy` CLI and harness coexist.
+  - Every request needs a `User-Agent` containing `antigravity` (upstream 403s otherwise). Use the full AGY client identity from the protocol reference: generic identities pass auth but receive a reduced model catalog without Gemini 4 Neon/Carbon.
+  - Gemini `thoughtSignature` parts are stored per session and replayed with tool results; OpenCode executes the returned `functionCall`s and the bridge sends them back as `functionResponse` parts.
+- **Antigravity (`agy`, legacy backend):**
   - Warm persistent multi-turn sessions via `agy --input-format stream-json --output-format stream-json`, avoiding per-turn cold starts while preserving `conversation_id` and cumulative token `usage`.
   - Session-scoped `--settings` override enforcing Neon's read-only/architect boundary (`deny: ["write_file(*)", "command(*)"]`) while auto-allowing our MCP server (`allow: ["mcp(awsom-qwen/*)", "read_file(*)"]`).
 - **OpenCode v2 (`v2.3.2+`):**
-  - Custom OpenAI-compatible provider (`antigravity/*`) pointing at `awsom-agy-bridge` for native token-by-token streaming in OpenCode's TUI.
+  - Custom OpenAI-compatible provider (`antigravity/*`) pointing at `awsom-agy-bridge` for native token-by-token streaming in OpenCode's TUI; streaming responses always terminate with the OpenAI `data: [DONE]` sentinel (both backends).
   - `Plugin.define` v2 plugin registering Tab-switchable primary agents (`Architect`, `Builder`), Qwen worker profiles, escalation tools, and telemetry hooks.
 
 ---
@@ -67,14 +78,14 @@
 ### Tab-Switchable Primary Modes
 1. **`Architect` (Primary — `antigravity/gemini-4-neon-high`):**
    - Primary conversational strategist in OpenCode's TUI.
-   - OpenCode's built-in edit/shell tools are disabled on this agent; `agy` handles orchestration via `awsom-qwen-mcp`.
+   - Tool handling depends on `architect.backend`: with `agy` (legacy), OpenCode's tool schemas are stripped and `agy` orchestrates its own Gemini tool loop via `awsom-qwen-mcp`; with `direct` (default), OpenCode's tool schemas are forwarded to Gemini and OpenCode executes the returned `functionCall`s, with the bridge replaying results (and `thoughtSignature`s) back to Cloud Code.
 2. **`Builder` (Primary — `litellm/qwen`):**
    - Direct, fast coding mode with OpenCode's full native toolset (file editing, bash, LSP, diffs).
-   - Includes `architect_consult` and `architect_review` tools backed by the **exact same mapped `agy` conversation**, so you or Qwen can pull Neon in without switching modes or losing context.
+   - Includes `architect_consult` and `architect_review` tools backed by the **exact same mapped Architect conversation** (Gemini session), so you or Qwen can pull Neon in without switching modes or losing context.
 
 ### Preventing Context Drift Between Modes
 - **`Architect` → `Builder`:** OpenCode's session history already contains Neon's streamed replies and plans, so `Builder` sees them immediately.
-- **`Builder` → `Architect`:** `awsom-agy-bridge` tracks the last synced OpenCode message ID and git state. When returning to `Architect`, it prepends a compact **Sync Delta** (summary of intervening `Builder` turns + `git diff --stat`) to the next prompt sent to `agy`.
+- **`Builder` → `Architect`:** `awsom-agy-bridge` tracks the last synced OpenCode message ID and git state. When returning to `Architect`, it prepends a compact **Sync Delta** (summary of intervening `Builder` turns + `git diff --stat`) to the next prompt sent to the Architect backend.
 
 ---
 
@@ -156,12 +167,20 @@ Stored in `awsom-harness.json` (project root) with fallback to `~/.config/awsom-
 ```json
 {
   "architect": {
-    "backend": "agy",
+    "backend": "direct",
     "model": "gemini-4-neon-high",
     "effort": "high",
     "bridgeHost": "127.0.0.1",
     "bridgePort": 47821,
-    "denyDirectEdits": true
+    "denyDirectEdits": true,
+    "baseUrl": "https://daily-cloudcode-pa.googleapis.com",
+    "baseUrlFallback": "https://cloudcode-pa.googleapis.com",
+    "tokenFile": "<home>/.gemini/antigravity-cli/antigravity-oauth-token",
+    "oauthTokenUrl": "https://oauth2.googleapis.com/token",
+    "userAgent": "antigravity/cli/1.5.25 (aidev_client; os_type=linux; arch=amd64; cl=1036773067; auth_method=consumer)",
+    "project": "",
+    "catalogTtlMs": 360000,
+    "historyLimit": 64
   },
   "workers": {
     "driver": "opencode",
@@ -186,6 +205,14 @@ Stored in `awsom-harness.json` (project root) with fallback to `~/.config/awsom-
 }
 ```
 
+`architect.backend` selects the Gemini transport: `direct` (default) uses the native Cloud Code
+`v1internal` client with the shared `agy` OAuth token; `agy` runs the legacy `agy` subprocess pool.
+Environment overrides: `AWSOM_ARCHITECT_BACKEND`, `AWSOM_AGY_TOKEN_FILE`, `AWSOM_AGY_OAUTH_CLIENT_ID`,
+`AWSOM_AGY_OAUTH_CLIENT_SECRET`, `AWSOM_CLOUD_CODE_URL`, `AWSOM_ARCHITECT_MODEL`,
+`AWSOM_ARCHITECT_EFFORT`, `AWSOM_BRIDGE_HOST`, `AWSOM_BRIDGE_PORT`, `AWSOM_AGY_BIN`. The OAuth client
+registration intentionally has no repository defaults; keep it in local config or env rather than
+committing it.
+
 ---
 
 ## 7. Repository & Package Layout
@@ -204,8 +231,9 @@ awsom-harness/
     │                            # session store (oc_session <-> agy_conv), telemetry
     ├── qwen-mcp/                # Stdio MCP server injected into `agy` via --settings;
     │                            # drives Qwen via `opencode run --auto` (or direct API)
-    ├── agy-bridge/              # Persistent `agy` stream-json process pool, Sync-Delta
-    │                            # injector, localhost OpenAI-compatible SSE server
+    ├── agy-bridge/              # OpenAI-compatible SSE server + Sync-Delta injector with
+    │                            # two backends: native Cloud Code client (auth, catalog,
+    │                            # quota, direct pool) and legacy `agy` process pool
     └── opencode-plugin/         # OpenCode v2 Plugin.define: Architect/Builder modes,
                                  # Qwen worker profiles, architect_consult/review tools
 ```
@@ -232,10 +260,11 @@ awsom-harness/
 - Integration tests with mock driver + real git worktree.
 
 ### Stage 3 — `packages/agy-bridge`
-- Warm `AgyProcessPool` managing persistent `agy --input-format stream-json --output-format stream-json` processes with idle TTL and crash recovery (`--conversation <id>` resume).
-- OpenAI-compatible HTTP/SSE server (`/v1/models`, `/v1/chat/completions`) translating `agy` `step_update` deltas (text + tool activity summaries) into OpenAI streaming chunks.
+- **Native direct backend (default):** `CloudCodeClient` speaking Cloud Code `v1internal` (daily/prod hosts, full AGY client `User-Agent` for the Neon/Carbon-capable catalog, bounded retry before the first SSE frame, no replay after streaming starts), `AntigravityAuth` (shared `agy login` token, singleflight refresh, atomic compare-and-write), `DirectArchitectPool` (per-session Gemini contents, `thoughtSignature`-safe tool replay), and OpenAI↔Gemini translation (`translate.ts`).
+- OpenAI-compatible HTTP/SSE server (`/v1/models`, `/v1/quota`, `/v1/chat/completions`, `/awsom/*`) for both backends; streaming responses end with the `data: [DONE]` sentinel.
+- Warm `AgyProcessPool` (legacy `architect.backend: "agy"`) managing persistent `agy --input-format stream-json --output-format stream-json` processes with idle TTL and crash recovery (`--conversation <id>` resume).
 - Builder→Architect **Sync Delta** tracker and injector.
-- Integration tests verifying SSE streaming, multi-turn continuity, and Sync Delta injection.
+- Integration tests against local fixtures (`test-upstream.ts`), plus opt-in live smoke tests gated by `AWSOM_LIVE=1` (account discovery, catalog, quota, tiny streaming inference, bridge SSE end-to-end). Protocol reference: [docs/protocols/cloud-code-v1internal.md](./docs/protocols/cloud-code-v1internal.md).
 
 ### Stage 4 — `packages/opencode-plugin` & `bin/awsom`
 - OpenCode v2 plugin registering:
@@ -245,7 +274,8 @@ awsom-harness/
   - Auto-start/health check for `awsom-agy-bridge` and session telemetry hooks.
 - CLI commands:
   - `awsom init` (writes `awsom-harness.json` and OpenCode provider/plugin wiring snippet),
-  - `awsom serve` (runs the localhost `agy` bridge daemon),
-  - `awsom doctor` (checks `agy`, `opencode`, configured Qwen endpoint, git, and bridge health),
+  - `awsom serve` (runs the localhost Architect bridge daemon),
+  - `awsom doctor` (checks node, config, git, `agy`, opencode, build artifacts, OpenCode/MCP wiring, the shared Antigravity OAuth token for the direct backend, and bridge health/backend),
+  - `awsom status` (bridge health/backend, Architect auth, live quota via `GET /v1/quota`, worktrees, session telemetry),
   - `awsom clean` (prunes orphaned `.awsom-worktrees`).
 - End-to-end verification: `Architect` plans → delegates `qwen_explore` → delegates `qwen_implement` in worktree → reviews diff → `qwen_apply` → `Tab` to `Builder` → `architect_review`.

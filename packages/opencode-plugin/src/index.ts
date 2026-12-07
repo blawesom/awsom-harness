@@ -202,11 +202,12 @@ export default Plugin.define({
     });
     disposers.push(() => modelReqReg.dispose());
 
-    // 3. Strip OpenCode tool schemas on `antigravity` turns since `agy` orchestrates
-    //    its own Gemini tool loop + `awsom-qwen` MCP server.
+    // The legacy agy backend orchestrates its own Gemini tool loop. In direct
+    // mode, forward OpenCode's tool schemas to Cloud Code; OpenCode executes
+    // returned function calls and the bridge replays their results.
     const ctxReg = await ctx.session.hook("context", async (req) => {
       if (String(req.model.providerID) !== ANTIGRAVITY_PROVIDER_ID) return;
-      req.tools = {};
+      if (config.architect.backend !== "direct") req.tools = {};
     });
     disposers.push(() => ctxReg.dispose());
 

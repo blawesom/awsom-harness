@@ -6,8 +6,10 @@ import {
   loadConfig,
   type AwsomConfig,
 } from "@awsom/core";
-import { AgyProcessPool } from "./agy-pool.js";
-import { buildArchitectPromptWithSyncDelta, type OpenAIMessage } from "./sync-delta.js";
+import { AgyProcessPool, type AgyTurnResult } from "./agy-pool.js";
+import { DirectArchitectPool } from "./direct-pool.js";
+import { buildArchitectPromptWithSyncDelta, type OpenAIMessage as LegacyOpenAIMessage } from "./sync-delta.js";
+import type { OpenAIChatRequest } from "./translate.js";
 
 const DEFAULT_ADVERTISED_MODELS = [
   "gemini-4-neon-high",
@@ -67,13 +69,15 @@ export interface BridgeServerOptions {
   sessionStore?: SessionStore;
   worktrees?: WorktreeManager;
   defaultCwd?: string;
+  /** Test seam for the native Cloud Code backend. */
+  directPool?: DirectArchitectPool;
 }
 
 export class AgyBridgeServer {
   readonly config: AwsomConfig;
   readonly sessionStore: SessionStore;
   readonly worktrees: WorktreeManager;
-  readonly pool: AgyProcessPool;
+  readonly pool: AgyProcessPool | DirectArchitectPool;
   private readonly defaultCwd: string;
   private server: http.Server | null = null;
   private actualPort = 0;
@@ -83,7 +87,10 @@ export class AgyBridgeServer {
     this.config = options.config ?? loadConfig({ cwd: this.defaultCwd });
     this.sessionStore = options.sessionStore ?? new SessionStore();
     this.worktrees = options.worktrees ?? new WorktreeManager(this.config);
-    this.pool = new AgyProcessPool(this.config, this.sessionStore);
+    this.pool =
+      this.config.architect.backend === "direct"
+        ? options.directPool ?? new DirectArchitectPool(this.config, this.sessionStore)
+        : new AgyProcessPool(this.config, this.sessionStore);
   }
 
   get port(): number {
@@ -147,6 +154,7 @@ export class AgyBridgeServer {
         ok: true,
         pid: process.pid,
         version: "0.1.0",
+        backend: this.config.architect.backend,
         activeWorkers: this.pool.activeCount(),
         architectModel: this.config.architect.model,
         effort: this.config.architect.effort,
@@ -155,16 +163,78 @@ export class AgyBridgeServer {
     }
 
     if (req.method === "GET" && (pathname === "/v1/models" || pathname === "/models")) {
-      const modelIds = Array.from(new Set([this.config.architect.model, ...DEFAULT_ADVERTISED_MODELS]));
+      let modelIds = Array.from(new Set([this.config.architect.model, ...DEFAULT_ADVERTISED_MODELS]));
+      let defaultModelId: string | undefined;
+      const metadata = new Map<string, { displayName?: string; maxTokens?: number; maxOutputTokens?: number }>();
+      if (this.pool instanceof DirectArchitectPool) {
+        try {
+          const catalog = await this.pool.client.fetchAvailableModels({
+            signal: AbortSignal.timeout(15_000),
+          });
+          modelIds = Array.from(new Set([this.config.architect.model, ...Object.keys(catalog.models ?? {})]));
+          defaultModelId = catalog.defaultAgentModelId;
+          for (const [id, model] of Object.entries(catalog.models ?? {})) {
+            metadata.set(id, {
+              displayName: model.displayName,
+              maxTokens: model.maxTokens,
+              maxOutputTokens: model.maxOutputTokens,
+            });
+          }
+        } catch {
+          // Keep the bridge usable while catalog auth/network recovers.
+        }
+      }
       sendJson(res, 200, {
         object: "list",
+        ...(defaultModelId ? { default_model: defaultModelId } : {}),
         data: modelIds.map((id) => ({
           id,
           object: "model",
           created: Math.floor(Date.now() / 1000),
           owned_by: "antigravity",
+          ...(metadata.get(id)?.displayName ? { display_name: metadata.get(id)!.displayName } : {}),
+          ...(metadata.get(id)?.maxTokens ? { context_length: metadata.get(id)!.maxTokens } : {}),
         })),
       });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/v1/quota") {
+      if (!(this.pool instanceof DirectArchitectPool)) {
+        sendJson(res, 400, {
+          error: { message: "Quota is only available with architect.backend=direct", type: "invalid_request" },
+        });
+        return;
+      }
+      try {
+        const [account, catalog, summary] = await Promise.all([
+          this.pool.client.loadCodeAssist(AbortSignal.timeout(20_000)),
+          this.pool.client.fetchAvailableModels({ signal: AbortSignal.timeout(20_000) }),
+          this.pool.client.retrieveUserQuotaSummary(AbortSignal.timeout(20_000)),
+        ]);
+        const models = Object.fromEntries(
+          Object.entries(catalog.models ?? {}).map(([id, model]) => [
+            id,
+            {
+              displayName: model.displayName,
+              remainingFraction: model.quotaInfo?.remainingFraction,
+              resetTime: model.quotaInfo?.resetTime,
+            },
+          ])
+        );
+        sendJson(res, 200, {
+          object: "awsom.quota",
+          email: this.pool.client.auth.getAccountEmail(),
+          project: account.cloudaicompanionProject,
+          tier: account.tier?.name ?? account.tier?.id,
+          defaultAgentModelId: catalog.defaultAgentModelId,
+          models,
+          groups: summary.groups ?? [],
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        sendJson(res, 502, { error: { message, type: "cloud_code_error" } });
+      }
       return;
     }
 
@@ -172,6 +242,7 @@ export class AgyBridgeServer {
       const cwd = url.searchParams.get("cwd") || this.defaultCwd;
       sendJson(res, 200, {
         ok: true,
+        backend: this.config.architect.backend,
         activeWorkers: this.pool.activeCount(),
         sessions: this.sessionStore.list(),
         worktrees: this.worktrees.listTasks(cwd),
@@ -204,18 +275,19 @@ export class AgyBridgeServer {
   }
 
   private async handleChatCompletions(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const body = await readJsonBody<{
-      model?: string;
-      messages?: OpenAIMessage[];
-      stream?: boolean;
-      effort?: string;
-    }>(req);
+    const body = await readJsonBody<OpenAIChatRequest & { effort?: string }>(req);
 
     const cwdHeader = req.headers["x-opencode-directory"];
     const cwd = typeof cwdHeader === "string" && cwdHeader.trim() ? cwdHeader.trim() : this.defaultCwd;
     const ocSessionId = deriveSessionId(req, cwd);
     const model = normalizeModelId(body.model, this.config.architect.model);
-    const messages = Array.isArray(body.messages) ? body.messages : [];
+
+    if (this.pool instanceof DirectArchitectPool) {
+      await this.handleDirectChatCompletions(body, res, { cwd, ocSessionId, model });
+      return;
+    }
+
+    const messages = (Array.isArray(body.messages) ? body.messages : []) as LegacyOpenAIMessage[];
     const workspace = this.worktrees.getWorkingTreeFingerprint(cwd);
     const sessionRecord = this.sessionStore.get(ocSessionId);
 
@@ -368,6 +440,59 @@ export class AgyBridgeServer {
         total_tokens: result.usageDelta.inputTokens + result.usageDelta.outputTokens,
       },
     });
+  }
+
+  private async handleDirectChatCompletions(
+    body: OpenAIChatRequest,
+    res: ServerResponse,
+    context: { cwd: string; ocSessionId: string; model: string }
+  ): Promise<void> {
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    if (messages.length === 0) {
+      sendJson(res, 400, { error: { message: "messages[] is required", type: "invalid_request" } });
+      return;
+    }
+    const pool = this.pool;
+    if (!(pool instanceof DirectArchitectPool)) return;
+    if (!body.stream) {
+      const result = await pool.chat({
+        ocSessionId: context.ocSessionId,
+        cwd: context.cwd,
+        request: { ...body, model: context.model },
+      });
+      sendJson(res, 200, result.completionBody);
+      return;
+    }
+
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+    });
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) res.write(": keepalive\n\n");
+    }, 20_000);
+    heartbeat.unref();
+    try {
+      await pool.chat({
+        ocSessionId: context.ocSessionId,
+        cwd: context.cwd,
+        request: { ...body, model: context.model },
+        onChunk: (chunk) => writeSseChunk(res, chunk),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      writeSseChunk(res, { error: { message, type: "cloud_code_error" } });
+    } finally {
+      clearInterval(heartbeat);
+      if (!res.writableEnded && !res.destroyed) {
+        // OpenAI SSE convention: terminate the stream with the [DONE] sentinel
+        // (mirrors the legacy agy backend path above).
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }
+    }
   }
 
   private async handleConsult(req: IncomingMessage, res: ServerResponse): Promise<void> {

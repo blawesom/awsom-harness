@@ -6,8 +6,26 @@ import { z } from "zod";
 export const EffortLevelSchema = z.enum(["low", "medium", "high", "xhigh", "max"]);
 export type EffortLevel = z.infer<typeof EffortLevelSchema>;
 
+export const ArchitectBackendSchema = z.enum(["direct", "agy"]);
+export type ArchitectBackend = z.infer<typeof ArchitectBackendSchema>;
+
+/**
+ * Default path of the Antigravity CLI's OAuth token file (`agy login` output).
+ * The direct backend reads and refreshes this token so the harness and the
+ * `agy` CLI share one credential.
+ */
+export function defaultAgyTokenFile(): string {
+  return process.env.AWSOM_AGY_TOKEN_FILE ||
+    path.join(os.homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+}
+
 export const ArchitectConfigSchema = z.object({
-  backend: z.enum(["agy"]).default("agy"),
+  /**
+   * "direct" — call Google's Cloud Code `v1internal:*` Gemini endpoints natively
+   *            using the `agy` OAuth token (no `agy` subprocess). Default.
+   * "agy"    — legacy mode: drive the `agy` CLI via `--input-format stream-json`.
+   */
+  backend: ArchitectBackendSchema.default("direct"),
   agyBinary: z.string().default("agy"),
   model: z.string().default("gemini-4-neon-high"),
   effort: EffortLevelSchema.default("high"),
@@ -17,6 +35,35 @@ export const ArchitectConfigSchema = z.object({
   idleTimeoutMs: z.number().int().min(10_000).default(15 * 60 * 1000),
   turnTimeoutMs: z.number().int().min(5_000).default(10 * 60 * 1000),
   mcpTimeoutSeconds: z.number().int().min(30).default(600),
+  /** Cloud Code `v1internal` chat/catalog base (consumer accounts use the daily channel). */
+  baseUrl: z.string().url().default("https://daily-cloudcode-pa.googleapis.com"),
+  /** Fallback base for chat on 429/5xx, and the base used for `loadCodeAssist`. */
+  baseUrlFallback: z.string().url().default("https://cloudcode-pa.googleapis.com"),
+  /** Path to the `agy` CLI OAuth token file shared with the direct backend. */
+  tokenFile: z.string().default(() => defaultAgyTokenFile()),
+  /** Google OAuth token endpoint used to refresh the `agy` credential. */
+  oauthTokenUrl: z.string().url().default("https://oauth2.googleapis.com/token"),
+  /**
+   * OAuth client registration paired with the shared `agy` credential. These
+   * values are installation secrets and deliberately have no repo defaults;
+   * set them in local config or AWSOM_AGY_OAUTH_CLIENT_ID/SECRET.
+   */
+  oauthClientId: z.string().default(""),
+  oauthClientSecret: z.string().default(""),
+  /**
+   * Full Antigravity CLI client identity. Besides the `antigravity` substring
+   * required for auth, Cloud Code uses this to select the client model catalog:
+   * generic UAs receive a reduced catalog without Gemini 4 Neon/Carbon.
+   */
+  userAgent: z
+    .string()
+    .default("antigravity/cli/1.5.25 (aidev_client; os_type=linux; arch=amd64; cl=1036773067; auth_method=consumer)"),
+  /** Cloud Code project id; empty string = discover via `loadCodeAssist`. */
+  project: z.string().default(""),
+  /** Model catalog cache TTL (the `agy` CLI refreshes roughly every 6 minutes). */
+  catalogTtlMs: z.number().int().min(10_000).default(6 * 60 * 1000),
+  /** Max Gemini contents retained per OpenCode session for consult/review context. */
+  historyLimit: z.number().int().min(8).max(512).default(64),
 });
 
 export const WorkersConfigSchema = z.object({
@@ -152,6 +199,11 @@ export function loadConfig(options: LoadConfigOptions = {}): AwsomConfig {
 
   if (process.env.AWSOM_ARCHITECT_MODEL) architectPatch.model = process.env.AWSOM_ARCHITECT_MODEL;
   if (process.env.AWSOM_ARCHITECT_EFFORT) architectPatch.effort = process.env.AWSOM_ARCHITECT_EFFORT;
+  if (process.env.AWSOM_ARCHITECT_BACKEND) architectPatch.backend = process.env.AWSOM_ARCHITECT_BACKEND;
+  if (process.env.AWSOM_AGY_TOKEN_FILE) architectPatch.tokenFile = process.env.AWSOM_AGY_TOKEN_FILE;
+  if (process.env.AWSOM_AGY_OAUTH_CLIENT_ID) architectPatch.oauthClientId = process.env.AWSOM_AGY_OAUTH_CLIENT_ID;
+  if (process.env.AWSOM_AGY_OAUTH_CLIENT_SECRET) architectPatch.oauthClientSecret = process.env.AWSOM_AGY_OAUTH_CLIENT_SECRET;
+  if (process.env.AWSOM_CLOUD_CODE_URL) architectPatch.baseUrl = process.env.AWSOM_CLOUD_CODE_URL;
   if (process.env.AWSOM_BRIDGE_HOST) architectPatch.bridgeHost = process.env.AWSOM_BRIDGE_HOST;
   if (process.env.AWSOM_BRIDGE_PORT) {
     const port = Number(process.env.AWSOM_BRIDGE_PORT);

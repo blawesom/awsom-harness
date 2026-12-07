@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import path from "node:path";
-import { AgyBridgeServer } from "@awsom/agy-bridge";
+import { AgyBridgeServer, AntigravityAuth } from "@awsom/agy-bridge";
 import { SessionStore, WorktreeManager, loadConfig } from "@awsom/core";
 import { runDoctor } from "./doctor.js";
 import { runInit } from "./init.js";
@@ -50,9 +50,11 @@ Commands:
   serve [--host 127.0.0.1] [--port 47821] [--cwd <dir>]
       Start the local Antigravity OpenAI-compatible SSE bridge daemon.
   doctor [--cwd <dir>]
-      Verify Node, git, agy, opencode, config, wiring, and bridge health.
+      Verify Node, git, agy, opencode, config, wiring, bridge health, and the
+      shared Antigravity OAuth token (direct backend).
   status [--cwd <dir>]
-      Show saved session telemetry, active worktrees, and bridge status.
+      Show bridge status, Architect backend/auth, live quota, saved session
+      telemetry, and active worktrees.
   clean [--cwd <dir>]
       Prune orphaned or unapplied .awsom-worktrees in the current repository.
   service <install | uninstall | status> [--cwd <dir>]
@@ -132,21 +134,74 @@ async function cmdStatus(flags: Record<string, string | boolean>): Promise<void>
   const baseURL = `http://${config.architect.bridgeHost}:${config.architect.bridgePort}`;
 
   let bridgeInfo = "stopped";
+  let bridgeBackend: string | undefined;
   try {
     const res = await fetch(`${baseURL}/health`, { signal: AbortSignal.timeout(1500) });
     if (res.ok) {
-      const h = (await res.json()) as { pid?: number; activeWorkers?: number };
-      bridgeInfo = `running (pid=${h.pid}, activeWorkers=${h.activeWorkers})`;
+      const h = (await res.json()) as { pid?: number; activeWorkers?: number; backend?: string };
+      bridgeBackend = h.backend;
+      bridgeInfo = `running (pid=${h.pid}, activeWorkers=${h.activeWorkers}, backend=${h.backend ?? "?"})`;
     }
   } catch {
     // not running
   }
 
   console.log(`Bridge: ${baseURL} — ${bridgeInfo}`);
-  console.log(`Architect: ${config.architect.model} (effort=${config.architect.effort})`);
+  console.log(`Architect: ${config.architect.model} (effort=${config.architect.effort}, backend=${config.architect.backend})`);
   console.log(
     `Workers: explore=${config.workers.exploreModel}, coder=${config.workers.coderModel}, maxRetries=${config.workers.maxRetries}`
   );
+
+  if (config.architect.backend === "direct") {
+    const auth = new AntigravityAuth({ config, persistRefresh: false });
+    try {
+      const file = auth.readTokenFile();
+      console.log(
+        `Auth: ${auth.tokenFilePath} (email=${file.id_token_email ?? "unknown"}, expiry=${file.token.expiry ?? "unknown"})`
+      );
+    } catch (err) {
+      console.log(`Auth: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // Live quota from the bridge's /v1/quota (direct backend only).
+  if (bridgeBackend === "direct") {
+    try {
+      const res = await fetch(`${baseURL}/v1/quota`, { signal: AbortSignal.timeout(20_000) });
+      if (res.ok) {
+        const quota = (await res.json()) as {
+          email?: string;
+          project?: string;
+          tier?: string;
+          defaultAgentModelId?: string;
+          models?: Record<string, { displayName?: string; remainingFraction?: number; resetTime?: string }>;
+          groups?: Array<{ displayName?: string; buckets?: Array<{ window?: string; remainingFraction?: number }> }>;
+        };
+        console.log(
+          `Quota: ${quota.email ?? "?"} / ${quota.project ?? "?"} (tier=${quota.tier ?? "?"}, default=${quota.defaultAgentModelId ?? "?"})`
+        );
+        for (const group of quota.groups ?? []) {
+          const windows = (group.buckets ?? [])
+            .map((b) => `${b.window ?? "?"}=${typeof b.remainingFraction === "number" ? `${Math.round(b.remainingFraction * 100)}%` : "?"}`)
+            .join(" ");
+          if (windows) console.log(`  - ${group.displayName ?? "group"}: ${windows}`);
+        }
+        const models = Object.entries(quota.models ?? {})
+          .filter(([, m]) => typeof m.remainingFraction === "number")
+          .sort((a, b) => (a[1].remainingFraction ?? 0) - (b[1].remainingFraction ?? 0));
+        for (const [id, m] of models.slice(0, 12)) {
+          console.log(
+            `  - ${id}: ${Math.round((m.remainingFraction ?? 0) * 100)}% remaining${m.resetTime ? ` (resets ${m.resetTime})` : ""}`
+          );
+        }
+        if (models.length > 12) console.log(`  … and ${models.length - 12} more models`);
+      } else {
+        console.log(`Quota: HTTP ${res.status} from ${baseURL}/v1/quota`);
+      }
+    } catch (err) {
+      console.log(`Quota: unavailable (${err instanceof Error ? err.message : String(err)})`);
+    }
+  }
 
   const tasks = wt.listTasks(cwd);
   console.log(`Active worktrees (${tasks.length}):`);

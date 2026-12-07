@@ -12,7 +12,18 @@ test("opencode-plugin defines awsom-harness and registers agent transforms, hook
 
   const mockCtx = {
     location: { directory: process.cwd() },
-    options: { autoStartBridge: false },
+    options: {
+      autoStartBridge: false,
+      // Isolate this fixture from the developer's real global awsom config.
+      config: {
+        architect: { backend: "agy", model: "gemini-4-neon-high" },
+        workers: {
+          coderModel: "litellm/qwen",
+          exploreModel: "litellm/qwen",
+          housekeepingModel: "litellm/qwen",
+        },
+      },
+    },
     agent: {
       async transform(fn: (editor: any) => void) {
         const agents = new Map<string, Record<string, unknown>>([

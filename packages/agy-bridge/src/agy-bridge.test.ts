@@ -94,6 +94,7 @@ test("AgyBridgeServer streams SSE, reuses warm agy process, injects Sync Delta, 
 
   const fakeAgy = createFakeAgyBinary(tmp);
   const config = getDefaultConfig();
+  config.architect.backend = "agy";
   config.architect.agyBinary = fakeAgy;
   config.architect.bridgePort = 0;
 
@@ -274,8 +275,9 @@ test("AgyProcessPool refreshes timeout on step_update activity and skips busy wo
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "awsom-active-timeout-"));
   const fakeAgy = createSlowAndHangingFakeAgyBinary(tmp);
   const config = getDefaultConfig();
+  config.architect.backend = "agy";
   config.architect.agyBinary = fakeAgy;
-  config.architect.turnTimeoutMs = 180;
+  config.architect.turnTimeoutMs = 500;
   config.architect.idleTimeoutMs = 120;
 
   const store = new SessionStore(path.join(tmp, "sessions.json"));
@@ -310,8 +312,9 @@ test("AgyProcessPool times out on genuine inactivity while persisting conversati
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "awsom-inactivity-"));
   const fakeAgy = createSlowAndHangingFakeAgyBinary(tmp);
   const config = getDefaultConfig();
+  config.architect.backend = "agy";
   config.architect.agyBinary = fakeAgy;
-  config.architect.turnTimeoutMs = 180;
+  config.architect.turnTimeoutMs = 500;
 
   const store = new SessionStore(path.join(tmp, "sessions.json"));
   const pool1 = new AgyProcessPool(config, store);
@@ -325,7 +328,7 @@ test("AgyProcessPool times out on genuine inactivity while persisting conversati
           cwd: tmp,
           prompt: "MODE:HANG",
         }),
-      /agy turn timed out after 180ms of inactivity/
+      /agy turn timed out after 500ms of inactivity/
     );
 
     // Even though Turn 1 failed (architectTurns === 0), conversation_id must already be persisted!

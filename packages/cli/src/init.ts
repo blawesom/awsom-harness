@@ -69,15 +69,15 @@ export function buildAntigravityProviderEntry(config: AwsomConfig): Record<strin
   const baseURL = `http://${config.architect.bridgeHost}:${config.architect.bridgePort}/v1`;
   const models: Record<string, unknown> = {
     [config.architect.model]: {
-      name: `${config.architect.model} (via agy)`,
+      name: `${config.architect.model} (via awsom)`,
       limit: { context: 1_000_000 },
     },
     "gemini-4-neon-xhigh": {
-      name: "gemini-4-neon-xhigh (via agy)",
+      name: "gemini-4-neon-xhigh (via awsom)",
       limit: { context: 1_000_000 },
     },
     "gemini-4-neon-medium": {
-      name: "gemini-4-neon-medium (via agy)",
+      name: "gemini-4-neon-medium (via awsom)",
       limit: { context: 1_000_000 },
     },
   };

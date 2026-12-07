@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { loadConfig, type AwsomConfig } from "@awsom/core";
+import { AntigravityAuth } from "@awsom/agy-bridge";
 import {
   getGlobalAgyMcpConfigPath,
   getOpenCodeConfigPath,
@@ -40,7 +41,7 @@ export async function runDoctor(cwd: string): Promise<{ checks: DoctorCheck[]; o
     checks.push({
       name: "config",
       status: "ok",
-      detail: `architect=${config.architect.model} (${config.architect.effort}), coder=${config.workers.coderModel}, bridge=${config.architect.bridgeHost}:${config.architect.bridgePort}`,
+      detail: `backend=${config.architect.backend}, architect=${config.architect.model} (${config.architect.effort}), coder=${config.workers.coderModel}, bridge=${config.architect.bridgeHost}:${config.architect.bridgePort}`,
     });
   } catch (err) {
     checks.push({
@@ -51,6 +52,8 @@ export async function runDoctor(cwd: string): Promise<{ checks: DoctorCheck[]; o
     return { checks, ok: false };
   }
 
+  const directBackend = config.architect.backend === "direct";
+
   // 3. git
   const gitRes = checkBinary("git", ["--version"]);
   checks.push({
@@ -59,15 +62,42 @@ export async function runDoctor(cwd: string): Promise<{ checks: DoctorCheck[]; o
     detail: gitRes.output,
   });
 
-  // 4. agy
+  // 4. agy (only required for the legacy backend or to mint the shared token)
   const agyRes = checkBinary(config.architect.agyBinary, ["--version"]);
   checks.push({
     name: "agy",
-    status: agyRes.ok ? "ok" : "fail",
-    detail: agyRes.ok ? `v${agyRes.output}` : `not runnable (${agyRes.output})`,
+    status: agyRes.ok ? "ok" : directBackend ? "warn" : "fail",
+    detail: agyRes.ok
+      ? `v${agyRes.output}`
+      : directBackend
+        ? `not runnable (${agyRes.output}) — direct backend only needs \`agy login\` once to create the token file`
+        : `not runnable (${agyRes.output})`,
   });
 
-  // 5. opencode
+  // 5. Antigravity OAuth credential (direct backend authenticates natively)
+  if (directBackend) {
+    const auth = new AntigravityAuth({ config, persistRefresh: false });
+    try {
+      const file = auth.readTokenFile();
+      const expiryMs = file.token.expiry ? Date.parse(file.token.expiry) : Number.NaN;
+      const expired = Number.isFinite(expiryMs) && expiryMs < Date.now();
+      checks.push({
+        name: "antigravity-auth",
+        status: expired ? "warn" : "ok",
+        detail: expired
+          ? `${auth.tokenFilePath} — access token expired ${file.token.expiry}; refreshed automatically from refresh_token`
+          : `${auth.tokenFilePath} (email=${file.id_token_email ?? "unknown"}, expiry=${file.token.expiry ?? "unknown"})`,
+      });
+    } catch (err) {
+      checks.push({
+        name: "antigravity-auth",
+        status: "fail",
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // 6. opencode
   const ocRes = checkBinary(config.workers.opencodeBinary, ["--version"]);
   checks.push({
     name: "opencode",
@@ -75,7 +105,7 @@ export async function runDoctor(cwd: string): Promise<{ checks: DoctorCheck[]; o
     detail: ocRes.output,
   });
 
-  // 6. Built artifacts
+  // 7. Built artifacts
   const mcpBuilt = fs.existsSync(paths.mcpServerEntry);
   const pluginBuilt = fs.existsSync(`${paths.pluginDir}/dist/index.js`);
   checks.push({
@@ -87,7 +117,7 @@ export async function runDoctor(cwd: string): Promise<{ checks: DoctorCheck[]; o
         : `missing build outputs (run 'npm run build' in ${paths.repoRoot})`,
   });
 
-  // 7. OpenCode wiring
+  // 8. OpenCode wiring
   const ocPath = getOpenCodeConfigPath();
   if (fs.existsSync(ocPath)) {
     try {
@@ -125,7 +155,7 @@ export async function runDoctor(cwd: string): Promise<{ checks: DoctorCheck[]; o
     });
   }
 
-  // 8. Antigravity MCP registration
+  // 9. Antigravity MCP registration
   const wsMcp = getWorkspaceAgyMcpConfigPath(cwd);
   const glMcp = getGlobalAgyMcpConfigPath();
   let mcpRegisteredWhere: string | null = null;
@@ -151,16 +181,19 @@ export async function runDoctor(cwd: string): Promise<{ checks: DoctorCheck[]; o
       : `awsom-qwen not found in ${wsMcp} or ${glMcp} (run 'awsom init')`,
   });
 
-  // 9. Bridge health
+  // 10. Bridge health
   const healthUrl = `http://${config.architect.bridgeHost}:${config.architect.bridgePort}/health`;
   try {
     const res = await fetch(healthUrl, { signal: AbortSignal.timeout(1500) });
     if (res.ok) {
-      const data = (await res.json()) as { pid?: number; activeWorkers?: number };
+      const data = (await res.json()) as { pid?: number; activeWorkers?: number; backend?: string };
+      const backendMismatch = Boolean(data.backend && data.backend !== config.architect.backend);
       checks.push({
         name: "bridge-health",
-        status: "ok",
-        detail: `running at ${healthUrl} (pid=${data.pid ?? "?"}, activeWorkers=${data.activeWorkers ?? 0})`,
+        status: backendMismatch ? "warn" : "ok",
+        detail: `running at ${healthUrl} (pid=${data.pid ?? "?"}, activeWorkers=${data.activeWorkers ?? 0}, backend=${data.backend ?? "?"})${
+          backendMismatch ? ` — config says backend=${config.architect.backend}; restart 'awsom serve' to pick it up` : ""
+        }`,
       });
     } else {
       checks.push({
